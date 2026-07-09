@@ -97,7 +97,6 @@ test('closing the detail modal drops the request it was waiting for', async () =
     for (const open of [
         () => detailApp.openModelDetail('org/a', 'files'),
         () => detailApp.openModelDetail('org/a', 'card'),
-        () => detailApp.openMsModelDetail('org/a'),
     ]) {
         const pending = open();
         detailApp.closeModelDetail();
@@ -105,7 +104,6 @@ test('closing the detail modal drops the request it was waiting for', async () =
         await pending;
         assert.equal(detailApp.hfModelDetail, null);
         assert.equal(detailApp.hfError, '');
-        assert.equal(detailApp.msError, '');
     }
 
     const pending = detailApp.openModelDetail('org/a', 'files');
@@ -123,24 +121,17 @@ test('closing the detail modal drops the request it was waiting for', async () =
     assert.equal(detailApp.hfModelDetail, null);
 });
 
-test('opening another model replaces the pending one across HF and ModelScope', async () => {
+test('opening another model replaces the pending one', async () => {
     const {detailApp, requests} = createDetailApp();
-    const first = detailApp.openMsModelDetail('org/a');
+    const first = detailApp.openModelDetail('org/a', 'files');
     const second = detailApp.openModelDetail('org/b', 'files');
     assert.equal(requests[0].signal.aborted, true);
     await first;
-    assert.equal(detailApp.msModelDetailLoading, false);
-    assert.equal(detailApp.msError, '');
+    assert.equal(detailApp.hfError, '');
     assert.equal(detailApp.hfModelDetailLoading, true);
     requests[1].resolve(respond({repo_id: 'org/b', files: [shard]}));
     await second;
     assert.equal(detailApp.hfSelectedNames().join(), 'model.safetensors');
-
-    const third = detailApp.openMsModelDetail('org/c');
-    assert.equal(detailApp.hfModelDetail, null);
-    requests[2].resolve(respond({repo_id: 'org/c'}));
-    await third;
-    assert.equal(detailApp.msModelDetail.repo_id, 'org/c');
 });
 
 test('a finished download request leaves another model\'s modal open', async () => {
