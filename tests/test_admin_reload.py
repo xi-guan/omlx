@@ -304,7 +304,6 @@ class TestApplyModelDirsRuntime:
         primary.mkdir()
 
         monkeypatch.setattr(admin_routes, "_hf_downloader", None)
-        monkeypatch.setattr(admin_routes, "_ms_downloader", None)
         monkeypatch.setattr(admin_routes, "_oq_manager", None)
         monkeypatch.setattr(admin_routes, "_hf_uploader", None)
 
@@ -357,7 +356,7 @@ def _reload_client(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: global_settings)
     monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
     monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: manager)
-    for name in ("_hf_downloader", "_ms_downloader", "_oq_manager", "_hf_uploader"):
+    for name in ("_hf_downloader", "_oq_manager", "_hf_uploader"):
         monkeypatch.setattr(admin_routes, name, None)
 
     async def _fake_require_admin():
