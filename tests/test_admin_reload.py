@@ -287,7 +287,6 @@ class TestApplyModelDirsRuntime:
         primary.mkdir()
 
         monkeypatch.setattr(admin_routes, "_hf_downloader", None)
-        monkeypatch.setattr(admin_routes, "_ms_downloader", None)
         monkeypatch.setattr(admin_routes, "_oq_manager", None)
         monkeypatch.setattr(admin_routes, "_hf_uploader", None)
 
