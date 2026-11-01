@@ -5235,6 +5235,21 @@ def _keeps_uncallable_tools(engine: BaseEngine, tools: list | None) -> bool:
     return bool(tools) and getattr(engine, "handles_tool_choice", False)
 
 
+def _tool_call_block_ids(
+    tool_choice: str | dict | None, tools: list | None, engine: BaseEngine
+) -> list[int] | None:
+    """Token ids that keep a tool_choice="none" request from calling the tools it sees.
+
+    The tools then stay in the prompt (as in vLLM), so the prompt keeps the
+    prefix of the turns that could call them and their cache still applies.
+    """
+    if tool_choice != "none" or not tools or _keeps_uncallable_tools(engine, tools):
+        return None
+    ids = getattr(getattr(engine, "tokenizer", None), "tool_call_start_tokens", None)
+    # blocking the first piece of a multi-token marker would block ordinary text too
+    return list(ids) if ids and len(ids) == 1 else None
+
+
 def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
@@ -5243,8 +5258,10 @@ def _resolve_template_tools(
     """Return the request tools, plus exposed MCP tools, in template form."""
     # Merge MCP tools with user-provided tools unless the request explicitly
     # disables tool use.
-    tools_disabled = request.tool_choice == "none" and not _keeps_uncallable_tools(
-        engine, request.tools
+    tools_disabled = (
+        request.tool_choice == "none"
+        and not _keeps_uncallable_tools(engine, request.tools)
+        and not _tool_call_block_ids(request.tool_choice, request.tools, engine)
     )
     if getattr(engine, "is_diffusion_model", False) and not getattr(
         engine, "supports_tool_calling", False
@@ -5566,11 +5583,14 @@ async def create_chat_completion(
             chat_kwargs["response_format"] = native_response_format
 
         # Add tools if provided (includes MCP tools)
-        if tools_for_template and request.tool_choice == "none":
+        block_ids = _tool_call_block_ids(request.tool_choice, request.tools, engine)
+        if tools_for_template and request.tool_choice == "none" and not block_ids:
             chat_kwargs["uncallable_tools"] = tools_for_template
             tools_for_template = None
         elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
+            if block_ids:
+                chat_kwargs["suppress_token_ids"] = block_ids
 
         # Add chat template kwargs
         if merged_ct_kwargs:
@@ -9124,13 +9144,14 @@ async def create_response(
         namespace_aliases: dict = {}
         openai_tools = convert_responses_tools(request.tools, namespace_aliases)
         is_diffusion = getattr(engine, "is_diffusion_model", False)
+        offered_tools = openai_tools or [
+            m for m in messages if m["role"] == "additional_tools"
+        ]
+        block_ids = _tool_call_block_ids(request.tool_choice, offered_tools, engine)
         tools_disabled = (
             request.tool_choice == "none"
-            and not _keeps_uncallable_tools(
-                engine,
-                openai_tools
-                or [m for m in messages if m["role"] == "additional_tools"],
-            )
+            and not _keeps_uncallable_tools(engine, offered_tools)
+            and not block_ids
         ) or (is_diffusion and not getattr(engine, "supports_tool_calling", False))
         adds_tools_in_place = (
             type(engine) in (BatchedEngine, VLMBatchedEngine)
@@ -9369,7 +9390,7 @@ async def create_response(
                     default_budget,
                 )
 
-        if tools_for_template and request.tool_choice == "none":
+        if tools_for_template and request.tool_choice == "none" and not block_ids:
             chat_kwargs["uncallable_tools"] = tools_for_template
             tools_for_template = None
         elif tools_for_template:
@@ -9378,6 +9399,8 @@ async def create_response(
         if callable_tools:
             parser_tools = _tools_for_template(callable_tools, resolved_model)
             chat_kwargs["parser_tools"] = parser_tools
+        if block_ids:
+            chat_kwargs["suppress_token_ids"] = block_ids
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
 
