@@ -5121,6 +5121,21 @@ def _engine_accepts_images(engine: BaseEngine) -> bool:
     )
 
 
+def _tool_call_block_ids(
+    tool_choice: str | dict | None, tools: list | None, engine: BaseEngine
+) -> list[int] | None:
+    """Token ids that keep a tool_choice="none" request from calling the tools it sees.
+
+    The tools then stay in the prompt (as in vLLM), so the prompt keeps the
+    prefix of the turns that could call them and their cache still applies.
+    """
+    if tool_choice != "none" or not tools:
+        return None
+    ids = getattr(getattr(engine, "tokenizer", None), "tool_call_start_tokens", None)
+    # blocking the first piece of a multi-token marker would block ordinary text too
+    return list(ids) if ids and len(ids) == 1 else None
+
+
 def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
@@ -5129,7 +5144,9 @@ def _resolve_template_tools(
     """Return the request tools, plus exposed MCP tools, in template form."""
     # Merge MCP tools with user-provided tools unless the request explicitly
     # disables tool use.
-    tools_disabled = request.tool_choice == "none"
+    tools_disabled = request.tool_choice == "none" and not _tool_call_block_ids(
+        request.tool_choice, request.tools, engine
+    )
     if getattr(engine, "is_diffusion_model", False) and not getattr(
         engine, "supports_tool_calling", False
     ):
@@ -5446,6 +5463,9 @@ async def create_chat_completion(
         # Add tools if provided (includes MCP tools)
         if tools_for_template:
             chat_kwargs["tools"] = tools_for_template
+            block_ids = _tool_call_block_ids(request.tool_choice, request.tools, engine)
+            if block_ids:
+                chat_kwargs["suppress_token_ids"] = block_ids
 
         # Add chat template kwargs
         if merged_ct_kwargs:
@@ -9030,7 +9050,8 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
-        tools_disabled = request.tool_choice == "none" or (
+        block_ids = _tool_call_block_ids(request.tool_choice, openai_tools, engine)
+        tools_disabled = (request.tool_choice == "none" and not block_ids) or (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
         )
@@ -9206,6 +9227,8 @@ async def create_response(
 
         if tools_for_template:
             chat_kwargs["tools"] = tools_for_template
+            if block_ids:
+                chat_kwargs["suppress_token_ids"] = block_ids
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
 
