@@ -76,6 +76,28 @@ test('explanations fill numbers in both English and Chinese', () => {
     }
 });
 
+test('precision tag tells builds of one model apart', () => {
+    const cases = [
+        ['mlx-community/Qwen4-35B-A3B-oQ4e-mtp', '4-bit'],
+        ['mlx-community/Qwen4-35B-A3B-oQ3e-mtp', '3-bit'],
+        ['Qwen4-35B-A3B-oQ2.5e-mtp', '2.5-bit'],
+        ['Qwen3.6-35B-A3B-oQ6-mtp', '6-bit'],
+        ['bge-m3-mlx-8bit', '8-bit'],
+        ['Qwen3-Embedding-0.6B-4bit-DWQ', '4-bit'],
+        ['BAAI-bge-reranker-v2-m3-mlx-fp16', '16-bit'],
+        ['Kokoro-82M-bf16', '16-bit'],
+        ['Qwen3.6-35B-A3B-DFlash2', null],
+        ['lettucedect-v2-qwen-2b', null],
+    ];
+    for (const [id, tag] of cases) assert.equal(lib.precision(id), tag, id);
+    for (const [id, vendor] of [['scottlowry/Ornith-1.5-35B-A3B-oQ6e-mtp', 'Ornith'], ['KRLabsOrg/lettucedect-v2-qwen-2b', 'KRLabs']]) {
+        const info = lib.describe(id);
+        assert.equal(info.vendor.name, vendor);
+        assert.ok(fs.existsSync(path.join(root, 'static', info.vendor.logo.replace('/admin/static/', ''))), vendor + ' logo file');
+    }
+    assert.equal(lib.describe(cases[0][0]).shortName, lib.describe(cases[1][0]).shortName);
+});
+
 test('unknown vendors fall back to a letter avatar', () => {
     const info = lib.describe('mlx-community/gemma-3-27b-it-4bit');
     assert.equal(info.vendor, null);

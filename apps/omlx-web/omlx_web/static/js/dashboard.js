@@ -515,7 +515,6 @@
             managerTypeTab: 'llm',
             managerTypeTabs: [
                 { id: 'llm',       labelKey: 'models.manager.tab.llm' },
-                { id: 'vlm',       labelKey: 'models.manager.tab.vlm' },
                 { id: 'embedding', labelKey: 'models.manager.tab.embedding' },
                 { id: 'reranker',  labelKey: 'models.manager.tab.reranker' },
                 { id: 'audio_stt', labelKey: 'models.manager.tab.stt' },
@@ -523,6 +522,14 @@
                 { id: 'audio_sts', labelKey: 'models.manager.tab.sts' },
                 { id: 'all',       labelKey: 'models.manager.tab.all' },
             ],
+            managerTypeMatches(model, tab) {
+                if (tab === 'all') return true;
+                return model.model_type === tab || (tab === 'llm' && model.model_type === 'vlm');
+            },
+            managerSortName(model) {
+                const id = model.display_name || model.name || '';
+                return (window.ActiveModels ? window.ActiveModels.describe(id).shortName : id).toLowerCase();
+            },
             get filteredHfModels() {
                 if (this.managerTypeTab === 'all') return this.hfModels;
                 return this.hfModels.filter(m => m.model_type === this.managerTypeTab);
@@ -7777,8 +7784,8 @@
                     let aVal, bVal;
                     switch (this.managerSortBy) {
                         case 'name':
-                            aVal = (a.display_name || a.name || '').toLowerCase();
-                            bVal = (b.display_name || b.name || '').toLowerCase();
+                            aVal = this.managerSortName(a);
+                            bVal = this.managerSortName(b);
                             break;
                         case 'type':
                             aVal = (this.managerModelInfo(a.name)?.model_type || 'llm').toLowerCase();

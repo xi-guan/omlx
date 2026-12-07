@@ -5,15 +5,16 @@
     const LOGO_DIR = '/admin/static/img/vendors/';
     const TERM = 'status.active_models.term.';
 
-    // matched against the first part of the id; logos are listed in vendor_deps.py
+    // matched against the first part of the id; logos are listed in vendor_deps.py, except ornith.png (ornith.ai favicon) and krlabs.png (KRLabsOrg HF avatar), both as 48px PNG
     const VENDORS = [
         { pattern: /^qwen/i, name: 'Qwen', logo: 'qwen-color.svg', about: 'vendor_qwen' },
+        { pattern: /^ornith$/i, name: 'Ornith', logo: 'ornith.png' },
         { pattern: /^(baai|bge)$/i, name: 'BAAI', logo: 'baai.svg', mono: true, about: 'vendor_baai' },
         { pattern: /^jina$/i, name: 'Jina AI', logo: 'jina.svg', mono: true },
         { pattern: /^mxbai$/i, name: 'Mixedbread' },
         { pattern: /^whisper$/i, name: 'OpenAI', logo: 'openai.svg', mono: true },
         { pattern: /^kokoro$/i, name: 'hexgrad' },
-        { pattern: /^lettucedect$/i, name: 'KRLabs' },
+        { pattern: /^lettucedect$/i, name: 'KRLabs', logo: 'krlabs.png' },
         { pattern: /^clef$/i, name: 'Cloudflare', logo: 'cloudflare-color.svg' },
     ];
     const FAMILIES = new Set(['bge', 'whisper', 'kokoro', 'lettucedect', 'clef']);
@@ -143,6 +144,12 @@
         return info;
     }
 
+    function precision(id) {
+        const part = describe(id).parts.find(p => ['oq', 'oqe', 'bits', 'fp16'].includes(p.key));
+        if (!part) return null;
+        return (part.key === 'fp16' ? '16' : part.vars.bits) + '-bit';
+    }
+
     function fill(text, vars) {
         return Object.entries(vars || {}).reduce((out, [name, value]) => out.split('{' + name + '}').join(String(value)), text);
     }
@@ -229,5 +236,5 @@
         return 'left: ' + left + 'px; width: ' + width + 'px; ' + vertical;
     }
 
-    root.ActiveModels = { describe, explain, vendorAbout, sourceLabel, status, popoverId, opensUp, dashboardModels, fixedPopoverStyle };
+    root.ActiveModels = { describe, precision, explain, vendorAbout, sourceLabel, status, popoverId, opensUp, dashboardModels, fixedPopoverStyle };
 })(typeof window !== 'undefined' ? window : globalThis);

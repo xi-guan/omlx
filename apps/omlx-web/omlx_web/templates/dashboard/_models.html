@@ -28,7 +28,7 @@
                         <!-- Filter tabs by model type -->
                         <div class="flex flex-wrap items-center gap-1.5 mb-3">
                             <template x-for="tab in managerTypeTabs" :key="tab.id">
-                                <button x-show="tab.id === 'all' || hfModels.some(m => m.model_type === tab.id)"
+                                <button x-show="tab.id === 'all' || hfModels.some(m => managerTypeMatches(m, tab.id))"
                                         x-cloak
                                         @click="managerTypeTab = tab.id"
                                         :class="managerTypeTab === tab.id
@@ -37,7 +37,7 @@
                                         class="px-3 py-1 text-xs font-medium rounded-full transition-all flex items-center gap-1.5">
                                     <span x-text="window.t(tab.labelKey)"></span>
                                     <span class="text-caption opacity-60"
-                                          x-text="tab.id === 'all' ? hfModels.length : hfModels.filter(m => m.model_type === tab.id).length"></span>
+                                          x-text="tab.id === 'all' ? hfModels.length : hfModels.filter(m => managerTypeMatches(m, tab.id)).length"></span>
                                 </button>
                             </template>
                         </div>
@@ -47,7 +47,7 @@
                                 <div class="flex items-center gap-3">
                                     <i data-lucide="hard-drive" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.manager.local_models') }}</span>
-                                    <span class="text-xs text-neutral-400" x-text="window.t('models.manager.models_count').replace('{count}', sortedManagerModels.filter(m => managerTypeTab === 'all' || m.model_type === managerTypeTab).length)"></span>
+                                    <span class="text-xs text-neutral-400" x-text="window.t('models.manager.models_count').replace('{count}', sortedManagerModels.filter(m => managerTypeMatches(m, managerTypeTab)).length)"></span>
                                 </div>
                                 <div class="flex items-center gap-1">
                                     <span x-show="hfUpdatesStatus" x-cloak class="hidden sm:inline text-xs text-neutral-400 mr-1" x-text="hfUpdatesStatus"></span>
@@ -111,32 +111,18 @@
                                         {{ t('models.manager.table.size') }}
                                         <span x-show="managerSortBy === 'size'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
                                     </div>
-                                    <div class="w-20 text-center"></div>
+                                    <div class="w-24 text-center"></div>
                                 </div>
 
                                 <!-- Table Body -->
                                 <div class="divide-y divide-neutral-100">
-                                    <div x-show="sortedManagerModels.filter(m => managerTypeTab === 'all' || m.model_type === managerTypeTab).length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
+                                    <div x-show="sortedManagerModels.filter(m => managerTypeMatches(m, managerTypeTab)).length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
                                          x-text="window.t('models.manager.no_match')"></div>
-                                    <template x-for="model in sortedManagerModels.filter(m => managerTypeTab === 'all' || m.model_type === managerTypeTab)" :key="model.name">
+                                    <template x-for="model in sortedManagerModels.filter(m => managerTypeMatches(m, managerTypeTab))" :key="model.name">
                                         <div class="flex items-center gap-4 px-4 sm:px-6 py-3 hover:bg-neutral-50 transition-colors">
                                             <!-- Name -->
                                             <div class="min-w-0 flex-1 flex items-center gap-2">
-                                                <template x-if="managerModelInfo(model.name)">
-                                                    <button
-                                                        @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
-                                                        @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
-                                                        @mouseleave="hideTip()"
-                                                        @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
-                                                        @blur="hideTip()"
-                                                        :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                        class="hidden sm:flex p-1 rounded-md flex-shrink-0 transition-all">
-                                                        <svg class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                                                    </button>
-                                                </template>
-                                                <span class="text-sm font-medium text-neutral-900 truncate"
-                                                      :title="model.display_name || model.name"
-                                                      x-text="model.display_name || model.name"></span>
+                                                {% include 'dashboard/_manager_model_name.html' %}
                                                 <template x-if="managerModelInfo(model.name)?.settings?.model_alias">
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                           x-text="managerModelInfo(model.name)?.settings?.model_alias"></span>
@@ -181,12 +167,13 @@
                                             <div class="hidden sm:flex w-24 justify-center">
                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 uppercase tracking-wide"
                                                       :title="model.model_format === 'lora' ? window.t('models.manager.lora_tooltip') : ''"
-                                                      x-text="model.model_format === 'lora' ? 'lora' : (managerModelInfo(model.name)?.model_type || 'llm')"></span>
+                                                      x-text="model.model_format === 'lora' ? 'lora' : (managerModelInfo(model.name)?.model_type === 'vlm' ? 'llm' : (managerModelInfo(model.name)?.model_type || 'llm'))"></span>
                                             </div>
                                             <!-- Size -->
                                             <div class="hidden sm:block w-24 text-center text-xs text-neutral-500 tabular-nums" x-text="model.size_formatted"></div>
                                             <!-- Actions: as wide as the header column so rows without settings align -->
-                                            <div class="flex items-center justify-end gap-1 shrink-0 min-w-20">
+                                            <div class="flex items-center justify-end gap-1 shrink-0" style="min-width: 6rem">
+                                                {% include 'dashboard/_manager_model_favorite.html' %}
                                                 <template x-if="managerModelInfo(model.name)">
                                                     <button @click="openModelSettingsFromManager(model.name)"
                                                             class="p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all"

@@ -280,7 +280,6 @@
   "models.manager.local_models": "로컬 모델",
   "models.manager.tab.all": "전체",
   "models.manager.tab.llm": "LLM",
-  "models.manager.tab.vlm": "VLM",
   "models.manager.tab.embedding": "임베딩",
   "models.manager.tab.reranker": "리랭커",
   "models.manager.tab.stt": "STT",

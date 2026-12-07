@@ -280,7 +280,6 @@
   "models.manager.local_models": "ローカルモデル",
   "models.manager.tab.all": "すべて",
   "models.manager.tab.llm": "LLM",
-  "models.manager.tab.vlm": "VLM",
   "models.manager.tab.embedding": "埋め込み",
   "models.manager.tab.reranker": "リランカー",
   "models.manager.tab.stt": "STT",

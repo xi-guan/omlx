@@ -280,7 +280,6 @@
   "models.manager.local_models": "Modèles locaux",
   "models.manager.tab.all": "Tous",
   "models.manager.tab.llm": "LLM",
-  "models.manager.tab.vlm": "VLM",
   "models.manager.tab.embedding": "Embedding",
   "models.manager.tab.reranker": "Reranker",
   "models.manager.tab.stt": "STT",

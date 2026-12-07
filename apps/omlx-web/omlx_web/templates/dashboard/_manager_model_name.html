@@ -1,0 +1,22 @@
+<span class="inline-flex items-center gap-2 min-w-0" tabindex="0"
+      x-data="{ info: ActiveModels.describe(model.display_name || model.name), amOpen: false, amStyle: '', get amSource() { return model.display_name || model.name; } }"
+      :aria-describedby="'manager-' + ActiveModels.popoverId(model.name)"
+      @mouseenter="amStyle = ActiveModels.fixedPopoverStyle($el); amOpen = true" @mouseleave="amOpen = false"
+      @focus="amStyle = ActiveModels.fixedPopoverStyle($el); amOpen = true" @blur="amOpen = false"
+      @keydown.escape="amOpen = false" @scroll.window.capture="amOpen = false" @resize.window="amOpen = false">
+    {% include 'dashboard/_model_logo.html' %}
+    <span class="text-sm font-medium text-neutral-900 truncate" x-text="info.shortName"></span>
+    <template x-teleport="body">
+        <div x-show="amOpen" x-cloak role="tooltip" :id="'manager-' + ActiveModels.popoverId(model.name)"
+             class="fixed z-50 px-4 py-3 space-y-2 bg-white border border-neutral-200 rounded-lg shadow-lg"
+             :style="amStyle">
+            {% include 'dashboard/_model_name_detail.html' %}
+        </div>
+    </template>
+</span>
+<template x-if="ActiveModels.precision(model.name)">
+    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap" x-text="ActiveModels.precision(model.name)"></span>
+</template>
+<template x-if="model.model_type === 'vlm'">
+    <span class="badge bg-violet-50 text-violet-700 border-violet-200 flex-shrink-0 whitespace-nowrap inline-flex items-center gap-1"><svg class="w-3 h-3" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>Vision</span>
+</template>
