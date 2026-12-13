@@ -67,14 +67,11 @@
     </script>
 
     <style>
-        /* Lucide icon fallback: sizing classes need a non-inline box, and the
-           display must match the block that Preflight gives the <svg> which
-           replaces it — inline-block would add baseline descender space and
-           grow the row until the 300ms poll swaps it (visible jump whenever
-           Alpine x-for/x-if rebuilds a subtree). */
+        /* Lucide icon fallback: ensure unprocessed <i data-lucide> elements
+           are inline-block so Tailwind w-*/h-* classes apply even if
+           lucide.min.js fails to load or createIcons() hasn't run yet. */
         [data-lucide] {
-            display: block;
-            vertical-align: middle;
+            display: inline-block;
         }
 
         /* Global UI tokens */
@@ -164,20 +161,8 @@
             pointer-events: none;
             box-shadow: 0 4px 12px rgb(var(--palette-black) / 0.15);
         }
-
-        /* disable all animations and transitions globally */
-        *, *::before, *::after {
-            animation-duration: 0.01ms !important;
-            animation-iteration-count: 1 !important;
-            transition-duration: 0.01ms !important;
-        }
-
-        /* flatten large border-radius to 0.5rem */
-        .rounded-lg { border-radius: 0.5rem !important; }
-        .rounded-xl { border-radius: 0.5rem !important; }
-        .rounded-2xl { border-radius: 0.5rem !important; }
-        .rounded-3xl { border-radius: 0.5rem !important; }
     </style>
+    <link rel="stylesheet" href="{{ static('css/fork.css') }}">
 
     {% block head %}{% endblock %}
 
