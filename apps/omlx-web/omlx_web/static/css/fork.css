@@ -1,0 +1,71 @@
+[data-lucide] {
+    display: block;
+    vertical-align: middle;
+}
+
+*, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+}
+
+.rounded-lg { border-radius: 0.5rem !important; }
+.rounded-xl { border-radius: 0.5rem !important; }
+.rounded-2xl { border-radius: 0.5rem !important; }
+.rounded-3xl { border-radius: 0.5rem !important; }
+
+div:has(> div > div > div > input[x-model="hfRepoId"]) {
+    margin-bottom: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+}
+div:has(> div > div > div > input[x-model="hfRepoId"]) > .border-b,
+div:has(> div > input[x-model="hfRepoId"]) {
+    display: none !important;
+}
+div:has(> div > div > input[x-model="hfRepoId"]) {
+    padding: 0 !important;
+}
+div:has(> div > div > input[x-model="hfRepoId"]) > [x-show] {
+    margin-top: 0 !important;
+    margin-bottom: 1rem !important;
+}
+
+main > .mx-auto {
+    padding-top: 1rem;
+    padding-bottom: 1.5rem;
+}
+main .page-tabs:not(.page-tabs--settings-rail) {
+    margin-bottom: 0.75rem;
+}
+main .page-tabs.page-tabs--settings-rail {
+    margin-bottom: 0;
+}
+main .mb-8:has(> h3.text-2xl, > div > h3.text-2xl, > div > div > h3.text-2xl) {
+    margin-bottom: 1rem;
+}
+main h2.uppercase.tracking-widest.mb-2 {
+    margin-bottom: 0.25rem;
+}
+main :is(h3.text-2xl, div:has(> h3.text-2xl), div:has(> div > h3.text-2xl)) ~ p.mt-2 {
+    margin-top: 0.25rem;
+}
+main .py-4.bg-neutral-100.border-b:not(dialog *, .fixed *) {
+    padding-top: 0.625rem;
+    padding-bottom: 0.625rem;
+}
+main .px-6.py-5:not(dialog *, .fixed *) {
+    padding-top: 0.875rem;
+    padding-bottom: 0.875rem;
+}
+main .px-6.py-4:not(.border-b, dialog *, .fixed *),
+main .divide-y > .py-4:not(dialog *, .fixed *) {
+    padding-top: 0.625rem;
+    padding-bottom: 0.625rem;
+}
+main .rounded-2xl.border.mb-6:not(dialog *, .fixed *) {
+    margin-bottom: 1rem;
+}
+main .segmented.mb-6 {
+    margin-bottom: 0.75rem;
+}
