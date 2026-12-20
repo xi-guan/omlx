@@ -111,9 +111,12 @@ _service-install:
     set -euo pipefail
     {{_log_lib}}
     uv_bin="$(command -v uv)" || { log_error "uv not found on PATH"; exit 1; }
-    mkdir -p "$HOME/.omlx/logs" "$(dirname "{{_plist_dst}}")"
+    launcher="$HOME/.local/libexec/launchd/omlx-server"
+    mkdir -p "$HOME/.omlx/logs" "$(dirname "{{_plist_dst}}")" "$(dirname "$launcher")"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$uv_bin" > "$launcher"
+    chmod +x "$launcher"
     log_info "rendering plist for this machine"
-    sed -e "s|__UV__|$uv_bin|g" \
+    sed -e "s|__UV__|$launcher|g" \
         -e "s|__PROJECT__|$PWD|g" \
         -e "s|__HOME__|$HOME|g" \
         "{{_plist_src}}" > "{{_plist_dst}}"
@@ -128,7 +131,7 @@ _service-uninstall:
     set -euo pipefail
     {{_log_lib}}
     launchctl unload "{{_plist_dst}}" 2>/dev/null || true
-    rm -f "{{_plist_dst}}"
+    rm -f "{{_plist_dst}}" "$HOME/.local/libexec/launchd/omlx-server"
     log_done "service removed"
 
 # show service status
