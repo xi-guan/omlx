@@ -57,6 +57,7 @@ _NAX_DISABLED = False
 _NAX_AVAILABLE: bool | None = None
 _NAX_BROKEN = False
 _DECODE_V2 = True
+_DECODE_SHARED = True
 _KERNELS: dict[str, object] = {}
 _VALIDATED: set[tuple] = set()
 _FAILURE_LOGGED = False
@@ -507,6 +508,95 @@ _U2_SOURCE = r"""
     if (inj_thread) inj[(size_t)r * HC + int(t)] = injv;
 """
 
+_SHARED_NR = "    const int nr = min(NR, ROWS - row0);\n"
+_SHARED_LIVE_NR = (
+    "    const int nr = min(NR, min(ROWS, int(live_row_count[0])) - row0);\n"
+    "    if (nr <= 0) return;\n"
+)
+
+_U2S_SOURCE = r"""
+    constexpr int PF = hc_pack_factor<BITS_U>();
+    constexpr int BP = hc_bytes_per_pack<BITS_U>();
+    constexpr int ROW_BYTES = R * BP / PF;
+    constexpr int GROUPS_R = R / GS_U;
+    constexpr int CH = 2 * PF;
+    constexpr int CPG = GS_U / CH;
+    constexpr int NC = R / CH;
+    constexpr int NCP = NC + 1;
+    constexpr int HB = NO / HC;
+    constexpr int JS = TGS / NC;
+    constexpr int KS = 4;
+    constexpr int PR = R + HC;
+    static_assert(HC == 4 && NO % 32 == 0 && TGS % NC == 0 && JS > 0 && NR * NO <= TGS,
+                  "up tiles: four streams, whole simdgroups, whole chunk rows");
+    const int row0 = int(threadgroup_position_in_grid.z) * NR;
+    const int nr = min(NR, ROWS - row0);
+    threadgroup T acts[NR][R];
+    threadgroup float q[NR][NO * NCP];
+    const uint t = thread_index_in_threadgroup;
+    const int h0 = int(threadgroup_position_in_grid.y) * HB;
+    const int me = int(t) / NO;
+    const int te = int(t) % NO;
+    const int s = te & 3;
+    const int h = h0 + (te >> 2);
+    const int n = s * H + h;
+    const bool epi = me < nr;
+    const float xnv = epi ? float(xn[(size_t)(row0 + me) * K + n]) : 0.0f;
+    const bool inj_thread = INJ != 0 && threadgroup_position_in_grid.y == 0 && te < HC && epi;
+    T injv = T(0.0f);
+    if (inj_thread) {
+        const device float* pp = parts + (size_t)(row0 + me) * KS * PR;
+        const int i = R + te;
+        float v = pp[i] + pp[PR + i] + pp[2 * PR + i] + pp[3 * PR + i];
+        v = v / float(HC);
+        injv = T(2.0f / (1.0f + metal::exp(-v)));
+    }
+    for (int m = 0; m < NR; ++m) {
+        if (m > 0 && m >= nr) continue;
+        const device float* pp = parts + (size_t)(row0 + m) * KS * PR;
+        for (int i = int(t); i < R; i += TGS) {
+            float v = pp[i] + pp[PR + i] + pp[2 * PR + i] + pp[3 * PR + i];
+            v = v / float(HC);
+            acts[m][i] = T(v / (1.0f + metal::exp(-v)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const int c = int(t) % NC;
+        const int gq = c / CPG;
+        const int e = c * CH;
+        float xv[NR][CH];
+        float sum[NR];
+        for (int m = 0; m < NR; ++m) {
+            if (m > 0 && m >= nr) continue;
+            sum[m] = hc_load_vector_tg<T, CH, BITS_U>(acts[m] + e, xv[m]);
+        }
+        for (int j = int(t) / NC; j < NO; j += JS) {
+            const int nj = (j / HB) * H + h0 + j % HB;
+            const device uint8_t* w = (const device uint8_t*)up_w + (size_t)nj * ROW_BYTES;
+            const float sc = float(up_s[(size_t)nj * GROUPS_R + gq]);
+            const float bi = float(up_b[(size_t)nj * GROUPS_R + gq]);
+            for (int m = 0; m < NR; ++m) {
+                if (m > 0 && m >= nr) continue;
+                q[m][j * NCP + c] = hc_qdot<CH, BITS_U>(w + e * BP / PF, xv[m], sc, bi, sum[m]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!epi) return;
+    const threadgroup float* qp = q[me] + (s * HB + (te >> 2)) * NCP;
+    float acc = 0.0f;
+    for (int c = 0; c < NC; ++c) {
+        acc += qp[c];
+    }
+    float gate = 1.0f / (1.0f + metal::exp(-acc));
+    float v = gate * xnv;
+    v += simd_shuffle_down(v, 1);
+    v += simd_shuffle_down(v, 2);
+    if (s == 0) mixed[(size_t)(row0 + me) * H + h] = T(v / float(HC));
+    if (inj_thread) inj[(size_t)(row0 + me) * HC + te] = injv;
+"""
+
 
 # Prefill epilogue for one row per threadgroup:
 # - mixed = mean over streams of sigmoid(up) * normed, with BF16 rounding after
@@ -639,6 +729,7 @@ def _kernel(
     source: str,
     header: str = "",
     row: str | None = None,
+    live_source: str | None = None,
 ):
     kernel = _KERNELS.get(name)
     if kernel is None:
@@ -650,7 +741,11 @@ def _kernel(
             source=source,
             ensure_row_contiguous=True,
         )
-        if row is None:
+        if live_source is not None:
+            kernel = live_rows.kernel(
+                rows=live_rows.template_rows("ROWS"), live_source=live_source, **options
+            )
+        elif row is None:
             kernel = mx.fast.metal_kernel(**options)
         else:
             kernel = live_rows.kernel(row=row, rows=live_rows.grid_rows(2), **options)
@@ -980,6 +1075,24 @@ def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inje
     )
 
 
+_SHARED_UP_OUTPUTS = 32
+_SHARED_UP_ROWS = 4
+
+
+def _shared_up_rows(rows: int, lowrank: int, up_bits: int) -> int | None:
+    """Rows per up threadgroup when each threadgroup applies its weights to
+    several rows, or None for one row per threadgroup."""
+    chunks = _up_chunks(up_bits, lowrank)
+    cap = min(
+        _SHARED_UP_ROWS,
+        _TG_MEMORY_BYTES // (lowrank * 2 + _SHARED_UP_OUTPUTS * (chunks + 1) * 4),
+        chunks * (_V2_UP_THREADS // chunks) // _SHARED_UP_OUTPUTS,
+    )
+    if not (_DECODE_SHARED and rows > 1 and cap > 1):
+        return None
+    return -(-rows // -(-rows // cap))
+
+
 def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject):
     """(written or None, normed, parts): the stream norm (with the pending write)
     and the per-slice down/inject simd sums, parts[row][slice][R + HC], in one launch."""
@@ -1042,19 +1155,26 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
     return written, normed, parts
 
 
-def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool):
+def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool, nr=None):
     """(mixed, inj): slice-sum combine and activations, then the up projection and stream mix."""
     chunks = _up_chunks(up.bits, lowrank)
     threads = chunks * (_V2_UP_THREADS // chunks)
-    outputs = _up_outputs(rows)
-    return _kernel(
-        "omlx_qwen4_hc_decode_up",
-        ["xn", "parts", "up_w", "up_s", "up_b"],
-        ["mixed", "inj"],
-        _U2_SOURCE,
-        header=_V2_HEADER,
-        row=_GRID_ROW,
-    )(
+    names = (["xn", "parts", "up_w", "up_s", "up_b"], ["mixed", "inj"])
+    if nr is None:
+        outputs, shared = _up_outputs(rows), []
+        kernel = _kernel(
+            "omlx_qwen4_hc_decode_up", *names, _U2_SOURCE, header=_V2_HEADER, row=_GRID_ROW
+        )
+    else:
+        outputs, shared = _SHARED_UP_OUTPUTS, [("NR", nr), ("ROWS", rows)]
+        kernel = _kernel(
+            "omlx_qwen4_hc_decode_up_shared",
+            *names,
+            _U2S_SOURCE,
+            header=_V2_HEADER,
+            live_source=_U2S_SOURCE.replace(_SHARED_NR, _SHARED_LIVE_NR),
+        )
+    return kernel(
         inputs=[normed, parts, up["weight"], up["scales"], up["biases"]],
         template=[
             ("T", dtype),
@@ -1067,8 +1187,9 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
             ("INJ", int(inject)),
             ("NO", outputs),
             ("TGS", threads),
+            *shared,
         ],
-        grid=(threads, hc * hidden // outputs, rows),
+        grid=(threads, hc * hidden // outputs, rows if nr is None else -(-rows // nr)),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, hidden), (rows, hc)],
         output_dtypes=[dtype, dtype],
@@ -1416,12 +1537,13 @@ def fused_forward(module, hyper_input, write=None):
             if operands is None:
                 return None
         v2 = _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
+        shared = _shared_up_rows(rows, lowrank, up.bits) if v2 else None
         if v2:
             written, normed, parts = _kernel_norm_down(
                 module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject
             )
             mixed, injection = _kernel_up_mix(
-                normed, parts, rows, hc, hidden, lowrank, dtype, up, inject is not None
+                normed, parts, rows, hc, hidden, lowrank, dtype, up, inject is not None, shared
             )
         else:
             written, normed = (
@@ -1497,6 +1619,7 @@ def fused_forward(module, hyper_input, write=None):
             inject.group_size if inject is not None else None,
             write is not None,
             v2,
+            shared,
         )
         if signature not in _VALIDATED:
             # Metal compilation is lazy. Validate once, without synchronizing
