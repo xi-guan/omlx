@@ -1653,6 +1653,150 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         assert mx.array_equal(new.view(mx.uint32), old.view(mx.uint32)).item()
 
 
+def _shared_both_ways(hc_fused, monkeypatch, module, hyper, write):
+    """fused_forward outputs with one row per up threadgroup and with shared rows."""
+    outputs = []
+    for shared in (False, True):
+        monkeypatch.setattr(hc_fused, "_DECODE_SHARED", shared)
+        out = hc_fused.fused_forward(module, hyper, write)
+        assert out is not None
+        outputs.append(out if isinstance(out, tuple) else (out,))
+    mx.eval(outputs)
+    return outputs
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("group_size", [32, 64])
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+def test_shared_up_rows_keep_per_row_bits(bits, group_size, dtype, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(4021 + bits + group_size + int(dtype == mx.float16))
+    for use_combine in (True, False):
+        module = _module(bits, use_combine, group_size=group_size, dtype=dtype)
+        for rows in (*range(1, 9), 16):
+            assert _two_launch_fits(hc_fused, monkeypatch, module, rows)
+            monkeypatch.setattr(hc_fused, "_DECODE_SHARED", True)
+            shared = hc_fused._shared_up_rows(rows, LOWRANK, bits)
+            assert shared == (None if rows == 1 else -(-rows // -(-rows // 4)))
+            hyper = (mx.random.normal((1, rows, WIDTH)) * 2).astype(dtype)
+            branch = mx.random.normal((1, rows, HIDDEN)).astype(dtype)
+            gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(dtype)
+            for write in (None, (branch, gate)):
+                _assert_same_bits(
+                    _shared_both_ways(hc_fused, monkeypatch, module, hyper, write)
+                )
+
+
+_U2S_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
+    float v = gate * xnv;
+    v += simd_shuffle_down(v, 1);
+    v += simd_shuffle_down(v, 2);
+    if (s == 0) mixed[(size_t)(row0 + me) * H + h] = T(v / float(HC));
+    if (inj_thread) inj[(size_t)(row0 + me) * HC + te] = injv;
+"""
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("bits,group_size", [(4, 32), (5, 64), (6, 32), (8, 64)])
+def test_shared_up_rows_keep_per_row_fp32_sums(bits, group_size):
+    """The up accumulators before the gate, which the BF16 outputs can hide."""
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(4022 + bits + group_size)
+    module = _module(bits, True, group_size=group_size)
+    down, up = module.input_mix_weight_down, module.input_mix_weight_up
+    chunks = hc_fused._up_chunks(bits, LOWRANK)
+    threads = chunks * (hc_fused._V2_UP_THREADS // chunks)
+
+    def accs(name, source, normed, parts, rows, outputs, z, extra=()):
+        return mx.fast.metal_kernel(
+            name=name,
+            input_names=["xn", "parts", "up_w", "up_s", "up_b"],
+            output_names=["mixed", "inj"],
+            header=hc_fused._V2_HEADER,
+            source=source,
+        )(
+            inputs=[normed, parts, up.weight, up.scales, up.biases],
+            template=[
+                ("T", mx.bfloat16),
+                ("BITS_U", bits),
+                ("GS_U", group_size),
+                ("K", WIDTH),
+                ("R", LOWRANK),
+                ("HC", HC),
+                ("H", HIDDEN),
+                ("INJ", 1),
+                ("NO", outputs),
+                ("TGS", threads),
+                *extra,
+            ],
+            grid=(threads, WIDTH // outputs, z),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[(rows, WIDTH), (rows, HC)],
+            output_dtypes=[mx.float32, mx.bfloat16],
+        )[0]
+
+    for rows in (2, 4, 5, 8):
+        flat = (mx.random.normal((rows, WIDTH)) * 2).astype(mx.bfloat16)
+        _, normed, parts = hc_fused._kernel_norm_down(
+            module, flat, None, rows, HC, HIDDEN, LOWRANK, mx.bfloat16, down,
+            module.block_inject_weight,
+        )
+        nr = hc_fused._shared_up_rows(rows, LOWRANK, bits)
+        old = accs(
+            "test_hc_up2_accs",
+            _probe(hc_fused._U2_SOURCE, _U2_EPILOGUE, "    mixed[(size_t)r * K + n] = acc;\n"),
+            normed,
+            parts,
+            rows,
+            hc_fused._up_outputs(rows),
+            rows,
+        )
+        new = accs(
+            "test_hc_up2_shared_accs",
+            _probe(
+                hc_fused._U2S_SOURCE,
+                _U2S_EPILOGUE,
+                "    mixed[(size_t)(row0 + me) * K + n] = acc;\n",
+            ),
+            normed,
+            parts,
+            rows,
+            hc_fused._SHARED_UP_OUTPUTS,
+            -(-rows // nr),
+            [("NR", nr), ("ROWS", rows)],
+        )
+        mx.eval(old, new)
+        assert mx.array_equal(new.view(mx.uint32), old.view(mx.uint32)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_shared_up_compilation_failure_returns_canonical_output(monkeypatch, caplog):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "_KERNELS", {})
+    monkeypatch.setattr(hc_fused, "_VALIDATED", set())
+    monkeypatch.setattr(hc_fused, "_FAILURE_LOGGED", False)
+    monkeypatch.setattr(
+        hc_fused, "_U2S_SOURCE", hc_fused._U2S_SOURCE + "\nintentional_compile_error;\n"
+    )
+    module = _module(4, True, hidden=64)
+    x = mx.ones((1, 2, HC * 64), dtype=mx.bfloat16)
+    expected = module._forward(x)
+    mx.eval(expected)
+    with caplog.at_level("WARNING", logger=hc_fused.logger.name):
+        actual = module(x)
+        mx.eval(actual)
+    assert not hc_fused._VALIDATED
+    for value, reference in zip(actual, expected, strict=True):
+        assert mx.array_equal(value, reference).item()
+    messages = [r for r in caplog.records if "failed closed" in r.getMessage()]
+    assert len(messages) == 1
+    assert "intentional_compile_error" in messages[0].getMessage()
+
+
 # Deferred residual writes: a real-shape stack must match eager writes bit for bit.
 # Each layer's tail write is carried into the next hyper-connection norm (and the
 # final mixer); the reference runs with deferred writes off.
@@ -1989,3 +2133,34 @@ def test_live_window_rows_keep_verify_bits(live, with_write):
     assert len(got) == len(want) > 0
     for a, b in zip(got, want, strict=True):
         assert mx.array_equal(a[:, :live], b).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 3, 5, 8])
+@pytest.mark.parametrize("with_write", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_live_window_rows_keep_decode_bits(live, with_write, shared, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "_DECODE_SHARED", shared)
+    mx.random.seed(20261222 + live)
+    module = _module(8)
+    x = (mx.random.normal((1, 8, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 8, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, 8, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    def run(rows):
+        write = (branch[:, :rows], gate[:, :rows]) if with_write else None
+        out = hc_fused.fused_forward(module, x[:, :rows], write)
+        assert out is not None
+        mx.eval(out)
+        return out
+
+    want = run(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        assert hc_fused._decode_v2(8, HC, HIDDEN, LOWRANK, 8, True)
+        got = run(8)
+    assert len(got) == len(want) == 3
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a[:, :live].view(mx.uint16), b.view(mx.uint16)).item()
