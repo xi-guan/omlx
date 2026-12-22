@@ -27,6 +27,7 @@ import numpy as np
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
 from .base import BaseNonStreamingEngine
+from .qwen3_asr_script_filter import install as install_qwen3_asr_script_filter
 
 logger = logging.getLogger(__name__)
 
@@ -800,6 +801,8 @@ class STTEngine(BaseNonStreamingEngine):
         # see the real problem instead of a downstream "Processor not found"
         # 500 during transcribe.
         _validate_stt_processor(model_name, model)
+        if blocked := install_qwen3_asr_script_filter(model):
+            logger.info(f"STT foreign-script tokens blocked: {blocked} ({self._model_name})")
 
         self._model = model
         logger.info(f"STT engine started: {self._model_name}")
