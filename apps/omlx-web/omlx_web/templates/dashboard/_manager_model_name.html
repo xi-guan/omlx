@@ -20,3 +20,8 @@
 <template x-if="model.model_type === 'vlm'">
     <span class="badge bg-violet-50 text-violet-700 border-violet-200 flex-shrink-0 whitespace-nowrap inline-flex items-center gap-1"><svg class="w-3 h-3" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>Vision</span>
 </template>
+<template x-if="managerModelInfo(model.name)?.is_helper">
+    <span class="badge bg-amber-50 text-amber-700 border-amber-200 flex-shrink-0 whitespace-nowrap"
+          :title="window.t('settings.models.table.helper_tooltip')"
+          x-text="window.t('settings.models.table.helper_badge')"></span>
+</template>
