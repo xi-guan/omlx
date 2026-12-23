@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 _DISABLED = False
 _INDEX_DISABLED = False
+_INDEX_RATIOS = (4, 8)
 MAX_ROWS = 16
 # MLX's vector SDPA: one pass below this many keys on 'd'/'s' GPUs.
 _TWO_PASS_KEYS = 1024
@@ -849,12 +850,15 @@ def prep_ready(
 def index_ready(
     dtype, heads: int, head_dim: int, compress_ratio: int, rotary_dim: int, pos_ndim: int
 ) -> bool:
-    """Whether ``index_rows`` serves this indexer layout (head dim 128); runs
+    """Whether ``index_rows`` serves this indexer layout (head dim 128,
+    ratios whose FP32 mean MLX also sums in key order); runs
     once on tiny inputs first, like ``prep_ready``."""
     global _INDEX_DISABLED
     if _DISABLED or _INDEX_DISABLED:
         return False
     if head_dim != 128 or rotary_dim % 2 or not 0 < rotary_dim <= head_dim:
+        return False
+    if compress_ratio not in _INDEX_RATIOS:
         return False
     signature = ("index", dtype, heads, head_dim, compress_ratio, rotary_dim, pos_ndim)
     if signature in _READY:

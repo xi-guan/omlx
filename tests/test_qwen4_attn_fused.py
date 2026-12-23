@@ -607,7 +607,8 @@ def test_masked_verify_index_launch_keeps_bits(monkeypatch, config, live):
     index_rows = attn_fused.index_rows
 
     def counting(*args, **kwargs):
-        launches.append(args[0].shape[1])
+        if args[0].ndim == 4:
+            launches.append(args[0].shape[1])
         return index_rows(*args, **kwargs)
 
     monkeypatch.setattr(attn_fused, "index_rows", counting)
@@ -647,7 +648,8 @@ def test_decode_index_launch_keeps_bits(monkeypatch, positions):
     index_rows = attn_fused.index_rows
 
     def counting(*args, **kwargs):
-        launches.append(args[0].shape[1])
+        if args[0].ndim == 4:
+            launches.append(args[0].shape[1])
         return index_rows(*args, **kwargs)
 
     monkeypatch.setattr(attn_fused, "index_rows", counting)
@@ -672,3 +674,42 @@ def test_decode_index_launch_keeps_bits(monkeypatch, positions):
     want = run(True)
     assert len(launches) == 9
     assert all(_bit_equal(g, w) for g, w in zip(got, want))
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("ratio", [2, 4, 8, 16, 32])
+def test_index_launch_serves_only_ratios_that_keep_the_pooling_bits(ratio, dtype):
+    indexer = _attention(seed=9).indexer
+    rotary = indexer.rotary_emb
+    raw = mx.ones((1, ratio, 128), dtype=dtype)
+    raw[:, 0, 0] = 2.0**25
+    raw[:, ratio // 2, 0] = -(2.0**25)
+    positions = _positions(0, ratio)[0]
+    ready = attn_fused.index_ready(dtype, 4, 128, ratio, rotary.dim, positions.ndim)
+    assert ready == (ratio in (4, 8))
+    if not ready:
+        return
+    _, got = attn_fused.index_rows(
+        mx.ones((1, 1, 5, 128), dtype=dtype),
+        raw,
+        indexer.q_layernorm._scale(),
+        indexer.k_layernorm._scale(),
+        indexer.q_layernorm.eps,
+        _positions(0, 1)[0],
+        positions,
+        rotary.inv_freq,
+        rotary.position_selector,
+        heads=4,
+        head_dim=128,
+        compress_ratio=ratio,
+        rotary_dim=rotary.dim,
+        rope_scale=rotary.attention_scaling,
+    )
+    want = language.pool_completed_index_keys(
+        raw,
+        positions,
+        compress_ratio=ratio,
+        index_key_norm=indexer.k_layernorm,
+        apply_index_rope=indexer._apply_rope,
+    )
+    assert _bit_equal(got, want)
