@@ -1827,6 +1827,21 @@ def test_trellis_moe_window_computes_only_the_live_rows(routed):
         assert mx.array_equal(run(x, residual), want)
 
 
+def test_trellis_moe_gate_up_order_keeps_bits(monkeypatch):
+    rng = np.random.default_rng(43)
+    moe, _, hidden = _routed_trellis_moe(rng)
+    for rows in (1, 2, 4, 7):
+        x = mx.array(rng.normal(0, 1, (1, rows, hidden)), mx.bfloat16)
+        route = moe._route(moe._logits(x))
+        outs, parts = [], []
+        for blocks_outer in (False, True):
+            monkeypatch.setattr(moe_kernels, "_GATE_UP_BLOCKS_OUTER", blocks_outer)
+            outs.append(moe(x).view(mx.uint16))
+            parts.append(moe.kernels()._gate_up(x, route[0])[0].view(mx.uint32))
+        assert mx.array_equal(*outs).item()
+        assert mx.array_equal(*parts).item()
+
+
 def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     rng = np.random.default_rng(19)
     weights = {}
