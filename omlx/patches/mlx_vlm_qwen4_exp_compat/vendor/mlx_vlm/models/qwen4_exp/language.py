@@ -437,8 +437,10 @@ class _QSAIndexerCache:
         apply_index_rope,
         *,
         cache_tag=None,
+        pool=None,
     ) -> mx.array:
-        """Return the completed block bank, computing only its new suffix."""
+        """Return the completed block bank, computing only its new suffix.
+        ``pool(raw_keys, positions)`` replaces the MLX pooling of that suffix."""
 
         if self._index_keys is None or self._index_position_ids is None:
             raise ValueError("QSA pooled keys require raw indexer state")
@@ -461,15 +463,23 @@ class _QSAIndexerCache:
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
-            new_pooled = pool_completed_index_keys(
-                self.index_keys,
-                self.index_position_ids,
-                compress_ratio=compress_ratio,
-                index_key_norm=index_key_norm,
-                apply_index_rope=apply_index_rope,
-                start_block=start_block,
-                stop_block=complete_blocks,
-            )
+            if pool is not None:
+                suffix = slice(
+                    start_block * compress_ratio, complete_blocks * compress_ratio
+                )
+                new_pooled = pool(
+                    self.index_keys[:, suffix], self.index_position_ids[..., suffix]
+                )
+            else:
+                new_pooled = pool_completed_index_keys(
+                    self.index_keys,
+                    self.index_position_ids,
+                    compress_ratio=compress_ratio,
+                    index_key_norm=index_key_norm,
+                    apply_index_rope=apply_index_rope,
+                    start_block=start_block,
+                    stop_block=complete_blocks,
+                )
             current_capacity = (
                 0
                 if self._pooled_index_keys is None
@@ -2236,6 +2246,79 @@ class Qwen4ExpQSAIndexer(nn.Module):
         rotated, _ = self.rotary_emb.apply_rotary(x, x, position_ids, unsqueeze_dim=1)
         return rotated
 
+    def _fused_index_ready(self, qk: mx.array, cache, position_ids: mx.array) -> bool:
+        rotary = self.rotary_emb
+        positions = getattr(cache, "index_position_ids", None)
+        return (
+            qk.shape[0] == 1
+            and qk.shape[1] <= attn_fused.MAX_ROWS
+            and isinstance(cache, _QSAIndexerCache)
+            and self.kv_heads == 1
+            and rotary.position_selector is not None
+            and rotary.pairing == "half_split"
+            and self.q_layernorm.group_size is None
+            and self.k_layernorm.group_size is None
+            and self.q_layernorm.eps == self.k_layernorm.eps
+            and positions is not None
+            and positions.ndim == position_ids.ndim
+            and cache.index_keys.dtype == qk.dtype
+            and attn_fused.index_ready(
+                qk.dtype,
+                self.n_heads,
+                self.head_dim,
+                self.compress_ratio,
+                rotary.dim,
+                position_ids.ndim,
+            )
+        )
+
+    def queries_and_pooled(self, qk: mx.array, cache, position_ids: mx.array):
+        """Append the raw keys of projected rows ``qk`` [B, S, heads, D]:
+        ``(queries [B, H, S, D], completed block bank)``."""
+        fused = self._fused_index_ready(qk, cache, position_ids)
+        cache.update_indexer(qk[:, :, self.n_heads :].squeeze(2), position_ids)
+        if not fused:
+            query = self.q_layernorm(qk[:, :, : self.n_heads]).transpose(0, 2, 1, 3)
+            return self._apply_rope(query, position_ids), cache.pooled_indexer_keys(
+                self.compress_ratio,
+                self.k_layernorm,
+                self._apply_rope,
+                cache_tag=self,
+            )
+        rotary = self.rotary_emb
+        queries = None
+
+        def index_rows(raw_keys=None, raw_positions=None):
+            nonlocal queries
+            queries, pooled = attn_fused.index_rows(
+                qk,
+                raw_keys,
+                self.q_layernorm._scale(),
+                self.k_layernorm._scale(),
+                self.q_layernorm.eps,
+                position_ids,
+                raw_positions,
+                rotary.inv_freq,
+                rotary.position_selector,
+                heads=self.n_heads,
+                head_dim=self.head_dim,
+                compress_ratio=self.compress_ratio,
+                rotary_dim=rotary.dim,
+                rope_scale=rotary.attention_scaling,
+            )
+            return pooled
+
+        bank = cache.pooled_indexer_keys(
+            self.compress_ratio,
+            self.k_layernorm,
+            self._apply_rope,
+            cache_tag=self,
+            pool=index_rows,
+        )
+        if queries is None:
+            index_rows()
+        return queries, bank
+
     def __call__(
         self,
         hidden_states: mx.array,
@@ -2327,6 +2410,11 @@ class Qwen4ExpQSAIndexer(nn.Module):
             return mx.concatenate(row_masks, axis=0)
 
         qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
+        if isinstance(past_len, int) and self._fused_index_ready(qk, cache, position_ids):
+            key_len = cache._index_offset + seq_len
+            if key_len // self.compress_ratio > self.block_topk:
+                query, pooled_keys = self.queries_and_pooled(qk, cache, position_ids)
+                return self._pooled_selection_mask(query, pooled_keys, past_len, key_len)
         query = qk[:, :, : self.n_heads]
         raw_keys = qk[:, :, self.n_heads :].squeeze(2)
         query = self.q_layernorm(query).transpose(0, 2, 1, 3)
@@ -3004,18 +3092,24 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.indexer.n_heads + self.indexer.kv_heads,
             self.indexer.head_dim,
         )
-        index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
-        ).transpose(0, 2, 1, 3)
-        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        cache.update_indexer(raw_index_keys, text_position_ids)
-        pooled_index_keys = self._singleton_pooled_keys(
-            cache, self.indexer.compress_ratio
-        )
-        index_queries = self.indexer._apply_rope(
-            index_queries,
-            text_position_ids,
-        ).transpose(0, 2, 1, 3)
+        if self.indexer._fused_index_ready(projected, cache, text_position_ids):
+            index_queries, pooled_index_keys = self.indexer.queries_and_pooled(
+                projected, cache, text_position_ids
+            )
+            index_queries = index_queries.transpose(0, 2, 1, 3)
+        else:
+            index_queries = self.indexer.q_layernorm(
+                projected[:, :, : self.indexer.n_heads]
+            ).transpose(0, 2, 1, 3)
+            raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
+            cache.update_indexer(raw_index_keys, text_position_ids)
+            pooled_index_keys = self._singleton_pooled_keys(
+                cache, self.indexer.compress_ratio
+            )
+            index_queries = self.indexer._apply_rope(
+                index_queries,
+                text_position_ids,
+            ).transpose(0, 2, 1, 3)
 
         quantized_cache = isinstance(
             cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
@@ -3276,16 +3370,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         projected = projected.reshape(
             batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
         )
-        index_queries = indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(
-            0, 2, 1, 3
-        )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
-        index_queries = indexer._apply_rope(index_queries, index_positions)
-        raw_pooled_keys = cache.pooled_indexer_keys(
-            indexer.compress_ratio,
-            indexer.k_layernorm,
-            indexer._apply_rope,
-            cache_tag=indexer,
+        index_queries, raw_pooled_keys = indexer.queries_and_pooled(
+            projected, cache, index_positions
         )
 
         if fused:
