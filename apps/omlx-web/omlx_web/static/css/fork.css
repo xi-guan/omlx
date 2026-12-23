@@ -69,3 +69,43 @@ main .rounded-2xl.border.mb-6:not(dialog *, .fixed *) {
 main .segmented.mb-6 {
     margin-bottom: 0.75rem;
 }
+
+button[\@click^="setSettingsTab('models')"]:not(.segmented__item--active) {
+    display: none !important;
+}
+
+#panel-models .flex > [style*="min-width: 6rem"] {
+    min-width: 12rem !important;
+}
+#panel-models .flex:has(> [\@click="toggleManagerSort('name')"]) > .w-24:last-child {
+    width: 12rem;
+}
+@media (max-width: 1023.98px) {
+    #panel-models .flex:has(> [style*="min-width: 6rem"]) {
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        row-gap: 0.375rem;
+    }
+    #panel-models .flex:has(> [style*="min-width: 6rem"]) > :first-child {
+        flex-basis: 100%;
+        flex-wrap: wrap;
+    }
+    #panel-models .flex:has(> [style*="min-width: 6rem"]) > :first-child .truncate {
+        white-space: normal;
+    }
+}
+@media (max-width: 639.98px) {
+    #panel-models .flex:has(> [style*="min-width: 6rem"]) {
+        justify-content: space-between;
+    }
+    #panel-models .flex:has(> [style*="min-width: 6rem"]) > .w-20 {
+        display: block;
+        width: auto;
+    }
+    #panel-models .flex > [style*="min-width: 6rem"] {
+        min-width: 0 !important;
+    }
+    #panel-models .flex:has(> [\@click="toggleManagerSort('name')"]) > .w-24:last-child {
+        display: none;
+    }
+}
