@@ -34,6 +34,7 @@ from . import codes, gemm, gemv
 
 DECODE_ROWS = 64
 NAX_DECODE_ROWS = 32
+_GATE_UP_BLOCKS_OUTER = gemv._ROWS_UNROLLED
 
 
 def decode_rows() -> int:
@@ -98,12 +99,7 @@ GU_ROUTE = r"""
 
 SELECT = r"""
     const int row = tg % M;
-    const int rest0 = tg / M;
-    const int split = rest0 % NSPLIT;
-    const int rest = rest0 / NSPLIT;
-    const int blk = rest % NBLK;
-    const int s = rest / NBLK;
-    const bool sh = HAS_SH && s == NSEL - 1;
+TG_ORDER    const bool sh = HAS_SH && s == NSEL - 1;
     const uint e = sh ? 0u : idx[row * TOPK + s];
     const device uint4* wp = (const device uint4*)(sh ? wsh : w) + size_t(e) * (size_t(N / 16) * (K / 16) * W4);
     const uint ei = sh ? uint(NE) : e;
@@ -116,6 +112,20 @@ SELECT = r"""
     const int tr = int(sg);
     const int R = blk * TR + tr;
     const device uint4* tbase = wp + size_t(R) * (K / 16) * (sh ? W4S : W4) + (k0 >> 9) * ((sh ? W4S : W4) * 32) + lane;
+"""
+
+SLOTS_OUTER = r"""    const int rest0 = tg / M;
+    const int split = rest0 % NSPLIT;
+    const int rest = rest0 / NSPLIT;
+    const int blk = rest % NBLK;
+    const int s = rest / NBLK;
+"""
+
+BLOCKS_OUTER = r"""    const int rest0 = tg / M;
+    const int s = rest0 % NSEL;
+    const int rest = rest0 / NSEL;
+    const int split = rest % NSPLIT;
+    const int blk = rest / NSPLIT;
 """
 
 GU_ISP = r"""const auto isp = isg;
@@ -782,9 +792,11 @@ def _activation(activation: tuple) -> str:
     return "inline float act(float g, float u) { " + body + " }\n"
 
 
-def _decode_body(mode: str, mixed: bool, small: bool) -> str:
+def _decode_body(mode: str, mixed: bool, small: bool, blocks_outer=False) -> str:
     gu = mode.startswith("gu")
-    select = SELECT.replace("ISP_XP", GU_ISP if gu else DN_ISP)
+    select = SELECT.replace("ISP_XP", GU_ISP if gu else DN_ISP).replace(
+        "TG_ORDER", BLOCKS_OUTER if gu and blocks_outer else SLOTS_OUTER
+    )
     if mode == "gu_route":
         select = gemv.replace_once(
             select,
@@ -894,10 +906,11 @@ def _decode_kernel(
     activation=("silu",),
     small=False,
     fused_act=False,
+    blocks_outer=False,
 ):
     mixed = shared_code != code
     body = (
-        _gate_up_reads(_decode_body(mode, mixed, small), activation)
+        _gate_up_reads(_decode_body(mode, mixed, small, blocks_outer), activation)
         .replace("CENTRE_S", codes.centre_literal(shared_code))
         .replace("CENTRE", codes.centre_literal(code))
     )
@@ -941,7 +954,7 @@ def _decode_kernel(
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
         rows=_launch_rows,
-        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}",
+        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}{'_bo' if blocks_outer else ''}",
         input_names=inputs,
         output_names=outputs,
         header=header,
@@ -1163,6 +1176,7 @@ class MoEBlock:
             self.activation if fused else ("silu",),
             small=self.rot_gu < 512,
             fused_act=fused,
+            blocks_outer=_GATE_UP_BLOCKS_OUTER,
         )(
             inputs=[
                 self.v_gu,
