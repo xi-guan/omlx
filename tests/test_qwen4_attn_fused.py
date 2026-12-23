@@ -532,3 +532,143 @@ def test_live_window_rows_equal_a_window_of_the_live_rows(context, live):
     assert _bit_equal(got[:, :live], want)
     for a, b in zip(_state(cache), want_state):
         assert _bit_equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "rows,blocks,pos_ndim,config,dtype",
+    [
+        (1, 0, 3, _CONFIG, mx.bfloat16),
+        (4, 1, 3, _CONFIG, mx.bfloat16),
+        (4, 600, 2, _CONFIG, mx.float32),
+        (16, 5, 3, _YARN_CONFIG, mx.float32),
+        (3, 2, 2, _YARN_CONFIG, mx.bfloat16),
+    ],
+    ids=["no-block", "default-bf16", "default-fp32", "yarn-fp32", "yarn-bf16"],
+)
+def test_index_rows_match_norms_pooling_and_mrope(rows, blocks, pos_ndim, config, dtype):
+    indexer = _attention(seed=9, config=config).indexer
+    mx.random.seed(rows + blocks)
+
+    def spread(shape):
+        # Magnitudes over 2^24, where the order of an FP32 sum shows.
+        return (mx.random.normal(shape) * 2 ** mx.random.uniform(-12, 12, shape)).astype(dtype)
+
+    def positions(start, length):
+        if pos_ndim == 2:
+            return _positions(start, length)[0]
+        index = mx.arange(length, dtype=mx.int32)
+        return (start + mx.stack([0 * index, index // 4, index % 4]))[:, None]
+
+    qk = spread((1, rows, 5, 128))
+    raw, raw_positions = spread((1, 4 * blocks, 128)), positions(30000, 4 * blocks)
+    row_positions = positions(40000, rows)
+    rotary = indexer.rotary_emb
+    want_q = indexer._apply_rope(
+        indexer.q_layernorm(qk[:, :, :4]).transpose(0, 2, 1, 3), row_positions
+    )
+
+    assert attn_fused.index_ready(dtype, 4, 128, 4, rotary.dim, pos_ndim)
+    got_q, got_pooled = attn_fused.index_rows(
+        qk,
+        raw if blocks else None,
+        indexer.q_layernorm._scale(),
+        indexer.k_layernorm._scale(),
+        indexer.q_layernorm.eps,
+        row_positions,
+        raw_positions if blocks else None,
+        rotary.inv_freq,
+        rotary.position_selector,
+        heads=4,
+        head_dim=128,
+        compress_ratio=4,
+        rotary_dim=rotary.dim,
+        rope_scale=rotary.attention_scaling,
+    )
+    assert _bit_equal(got_q, want_q)
+    if blocks:
+        want_pooled = language.pool_completed_index_keys(
+            raw,
+            raw_positions,
+            compress_ratio=4,
+            index_key_norm=indexer.k_layernorm,
+            apply_index_rope=indexer._apply_rope,
+        )
+        assert _bit_equal(got_pooled, want_pooled)
+    else:
+        assert got_pooled is None
+
+
+@pytest.mark.parametrize("live", [None, 2])
+@pytest.mark.parametrize("config", [_CONFIG, _YARN_CONFIG], ids=["default", "yarn"])
+def test_masked_verify_index_launch_keeps_bits(monkeypatch, config, live):
+    """Verify windows at every block phase, with the pooled bank they leave."""
+    attn = _attention(seed=7, config=config)
+    launches = []
+    index_rows = attn_fused.index_rows
+
+    def counting(*args, **kwargs):
+        launches.append(args[0].shape[1])
+        return index_rows(*args, **kwargs)
+
+    monkeypatch.setattr(attn_fused, "index_rows", counting)
+
+    def run(disabled):
+        monkeypatch.setattr(attn_fused, "_INDEX_DISABLED", disabled)
+        cache = _prefill_chunked(attn, 2061, seed=8)
+        mx.random.seed(3)
+        outs = []
+        for rows in (4, 3, 2, 4, 4, 3):
+            x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+            keep = rows if live is None else live
+            if live is None:
+                out = _step(attn, cache, x)
+            else:
+                with live_rows.window(mx.array([live], dtype=mx.uint32), rows):
+                    out = _step(attn, cache, x)
+            cache.trim(rows - keep)
+            outs += [out[:, :keep], cache.index_keys]
+        outs.append(cache._pooled_index_keys[:, : cache._pooled_index_offset])
+        mx.eval(outs)
+        return outs
+
+    got = run(False)
+    assert launches == [4, 3, 2, 4, 4, 3]
+    want = run(True)
+    assert len(launches) == 6
+    assert all(_bit_equal(g, w) for g, w in zip(got, want))
+
+
+@pytest.mark.parametrize("positions", ["mrope", "none"])
+def test_decode_index_launch_keeps_bits(monkeypatch, positions):
+    """One-token steps past the budget: the masked path with MRoPE positions,
+    gathered QSA decode without."""
+    attn = _attention(seed=7)
+    launches = []
+    index_rows = attn_fused.index_rows
+
+    def counting(*args, **kwargs):
+        launches.append(args[0].shape[1])
+        return index_rows(*args, **kwargs)
+
+    monkeypatch.setattr(attn_fused, "index_rows", counting)
+
+    def run(disabled):
+        monkeypatch.setattr(attn_fused, "_INDEX_DISABLED", disabled)
+        cache = _prefill_chunked(attn, 2061, seed=8)
+        if positions == "none":
+            cache.index_position_ids = _positions(0, 2061)[0]
+        mx.random.seed(3)
+        outs = []
+        for _ in range(9):
+            x = (mx.random.normal((1, 1, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+            position_ids = _positions(cache.offset, 1) if positions == "mrope" else None
+            outs.append(attn(x, mask=None, cache=cache, position_ids=position_ids))
+        outs += [cache.index_keys, cache._pooled_index_keys[:, : cache._pooled_index_offset]]
+        mx.eval(outs)
+        return outs
+
+    got = run(False)
+    assert launches == [1] * 9
+    want = run(True)
+    assert len(launches) == 9
+    assert all(_bit_equal(g, w) for g, w in zip(got, want))

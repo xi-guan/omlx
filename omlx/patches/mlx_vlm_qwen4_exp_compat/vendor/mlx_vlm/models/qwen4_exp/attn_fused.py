@@ -13,6 +13,8 @@ replace most of them with the same float operations in the same order:
   YaRN attention scaling it follows mlx-vlm's eager MRoPE, which serves YaRN.
   Its arithmetic does not depend on the GPU, so prefill rows use it on every
   GPU (``prep_ready``).
+* ``index_rows``: past the budget, the QSA indexer's query norm and MRoPE
+  and the pooling of newly completed key blocks, in one launch.
 * ``dense_sdpa_gate``: MLX 0.32.2's vector SDPA plan of each row -- the
   one-pass kernel below 1024 keys, the two-pass kernel with 128 partitions
   from 1024 keys (Apple 'd' GPUs) -- then MLX's multiply by the gate's
@@ -41,6 +43,7 @@ from omlx.patches import live_rows
 logger = logging.getLogger(__name__)
 
 _DISABLED = False
+_INDEX_DISABLED = False
 MAX_ROWS = 16
 # MLX's vector SDPA: one pass below this many keys on 'd'/'s' GPUs.
 _TWO_PASS_KEYS = 1024
@@ -113,12 +116,16 @@ _PREP_SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // mlx-vlm's MRoPE kernel over [1, heads, q_len, D].
-    const int half_dim = ROT / 2;
     device T* x_out = is_q
         ? queries + ((size_t)h * q_len + t) * D
         : keys + ((size_t)(h - QH) * q_len + t) * D;
-    for (int slot = int(lid); slot < half_dim + D - ROT; slot += 64) {
+    #define POSITION(axis) position_ids[(axis) * q_len + t]
+"""
+
+# mlx-vlm's MRoPE kernel on one head of one row, D / 4 threads.
+_ROPE_SOURCE = r"""
+    const int half_dim = ROT / 2;
+    for (int slot = int(lid); slot < half_dim + D - ROT; slot += D / 4) {
         if (slot >= half_dim) {
             const int pass_d = ROT + slot - half_dim;
             x_out[pass_d] = normed[pass_d];
@@ -129,7 +136,7 @@ _PREP_SOURCE = r"""
         int pair_d = d + half_dim;
         // POS_NDIM is a template argument, not a macro, so #if cannot test it.
         const int axis = POS_NDIM == 3 ? int(position_selector[freq_idx]) : 0;
-        float pos = static_cast<float>(position_ids[axis * q_len + t]);
+        float pos = static_cast<float>(POSITION(axis));
         float angle = pos * static_cast<float>(inv_freq[freq_idx]);
         if (rope_scale[0] != 1.0f) {
             // YaRN runs mlx-vlm's eager MRoPE instead: precise cos/sin times
@@ -151,6 +158,58 @@ _PREP_SOURCE = r"""
         x_out[d] = static_cast<T>(xv * c - xp * s);
         x_out[pair_d] = static_cast<T>(xp * c + xv * s);
     }
+"""
+
+# The QSA indexer's query norm and MRoPE for every head and row, and the mean,
+# norm and MRoPE of each newly completed key block: one threadgroup (one
+# simdgroup, MLX's rms_norm layout for an axis of 128) per query head or block.
+_INDEX_SOURCE = r"""
+    constexpr int N_READS = 4;
+    const uint lid = thread_position_in_threadgroup.x;
+    const int slot_id = threadgroup_position_in_grid.y;
+    const bool is_q = slot_id < QH * ROWS;
+    const int t = is_q ? slot_id / QH : (slot_id - QH * ROWS) * RATIO;
+    const int h = is_q ? slot_id % QH : 0;
+
+    threadgroup float local_inv_mean[1];
+    threadgroup T normed[D];
+
+    const device float* w = (is_q ? q_scale : k_scale) + lid * N_READS;
+    float acc = 0;
+    float thread_x[N_READS];
+    for (int i = 0; i < N_READS; i++) {
+        const uint d = lid * N_READS + i;
+        if (is_q) {
+            thread_x[i] = static_cast<float>(
+                projected[(size_t)t * ((QH + 1) * D) + h * D + d]);
+        } else {
+            float total = 0;
+            for (int j = 0; j < RATIO; j++) {
+                total += static_cast<float>(raw_keys[(size_t)(t + j) * D + d]);
+            }
+            thread_x[i] = static_cast<float>(static_cast<T>(total * (1.0f / RATIO)));
+        }
+        acc += thread_x[i] * thread_x[i];
+    }
+    acc = simd_sum(acc);
+    if (lid == 0) {
+        local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < N_READS; i++) {
+        const float y = w[i] * static_cast<float>(thread_x[i] * local_inv_mean[0]);
+        normed[lid * N_READS + i] = static_cast<T>(y);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device T* x_out = is_q
+        ? queries + ((size_t)h * ROWS + t) * D
+        : pooled + (size_t)(t / RATIO) * D;
+    #define POSITION(axis) (is_q \
+        ? position_ids[(axis) * position_ids_strides[0] \
+              + t * position_ids_strides[POS_NDIM - 1]] \
+        : raw_positions[(axis) * raw_positions_strides[0] \
+              + t * raw_positions_strides[POS_NDIM - 1]])
 """
 
 # A chain visits its keys four at a time, held in registers with fixed names
@@ -443,7 +502,29 @@ def _kernel(name: str):
                 "rope_scale",
             ],
             output_names=["queries", "keys"],
-            source=_PREP_SOURCE,
+            source=_PREP_SOURCE + _ROPE_SOURCE,
+        )
+    elif name == "index":
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.y) < QH * ROWS"
+            " ? int(threadgroup_position_in_grid.y) / QH : -1",
+            rows=live_rows.template_rows("ROWS"),
+            name="omlx_qwen4_attn_index",
+            input_names=[
+                "projected",
+                "raw_keys",
+                "q_scale",
+                "k_scale",
+                "eps",
+                "position_ids",
+                "raw_positions",
+                "inv_freq",
+                "position_selector",
+                "rope_scale",
+            ],
+            output_names=["queries", "pooled"],
+            source=_INDEX_SOURCE + _ROPE_SOURCE,
+            ensure_row_contiguous=False,
         )
     elif name == "one_chains":
         kernel = live_rows.kernel(
@@ -587,6 +668,64 @@ def prep_qk(
     )
 
 
+def index_rows(
+    projected: mx.array,
+    raw_keys: mx.array | None,
+    q_scale: mx.array,
+    k_scale: mx.array,
+    eps: float,
+    position_ids: mx.array,
+    raw_positions: mx.array | None,
+    inv_freq: mx.array,
+    position_selector: mx.array,
+    *,
+    heads: int,
+    head_dim: int,
+    compress_ratio: int,
+    rotary_dim: int,
+    rope_scale: float = 1.0,
+):
+    """``(queries [1, heads, R, D], pooled [1, N, D])``: the indexer's query
+    norm and MRoPE for ``R`` projected rows (``heads`` queries then one key
+    each), and the pooled keys of the ``N`` complete blocks of ``raw_keys``
+    [1, N * ratio, D] at ``raw_positions``; ``pooled`` is None without them.
+    ``D`` = 128."""
+    projected = mx.contiguous(projected.reshape(-1, (heads + 1) * head_dim))
+    rows = projected.shape[0]
+    blocks = 0 if raw_keys is None else raw_keys.shape[1] // compress_ratio
+    if not blocks:
+        raw_keys, raw_positions = projected, position_ids
+    dtype = projected.dtype
+    queries, pooled = _kernel("index")(
+        inputs=[
+            projected,
+            raw_keys,
+            q_scale,
+            k_scale,
+            _scalar(eps, mx.float32),
+            position_ids,
+            raw_positions,
+            inv_freq,
+            position_selector,
+            _scalar(rope_scale, mx.float32),
+        ],
+        template=[
+            ("T", dtype),
+            ("QH", heads),
+            ("ROWS", rows),
+            ("D", head_dim),
+            ("ROT", rotary_dim),
+            ("POS_NDIM", position_ids.ndim),
+            ("RATIO", compress_ratio),
+        ],
+        grid=(head_dim // 4, heads * rows + blocks, 1),
+        threadgroup=(head_dim // 4, 1, 1),
+        output_shapes=[(1, heads, rows, head_dim), (1, max(blocks, 1), head_dim)],
+        output_dtypes=[dtype, dtype],
+    )
+    return queries, pooled if blocks else None
+
+
 def dense_sdpa_gate(
     queries: mx.array,
     keys: mx.array,
@@ -701,6 +840,51 @@ def prep_ready(
         _DISABLED = True
         logger.warning(
             "Qwen4 fused attention kernels failed; using the MLX path", exc_info=True
+        )
+        return False
+    _READY.add(signature)
+    return True
+
+
+def index_ready(
+    dtype, heads: int, head_dim: int, compress_ratio: int, rotary_dim: int, pos_ndim: int
+) -> bool:
+    """Whether ``index_rows`` serves this indexer layout (head dim 128); runs
+    once on tiny inputs first, like ``prep_ready``."""
+    global _INDEX_DISABLED
+    if _DISABLED or _INDEX_DISABLED:
+        return False
+    if head_dim != 128 or rotary_dim % 2 or not 0 < rotary_dim <= head_dim:
+        return False
+    signature = ("index", dtype, heads, head_dim, compress_ratio, rotary_dim, pos_ndim)
+    if signature in _READY:
+        return True
+    try:
+        scale = mx.ones((head_dim,), dtype=mx.float32)
+        lead = (3, 1) if pos_ndim == 3 else (1,)
+        half = rotary_dim // 2
+        with live_rows.paused():
+            mx.eval(
+                *index_rows(
+                    mx.ones((1, (heads + 1) * head_dim), dtype=dtype),
+                    mx.ones((1, compress_ratio, head_dim), dtype=dtype),
+                    scale,
+                    scale,
+                    1e-6,
+                    mx.zeros((*lead, 1), dtype=mx.int32),
+                    mx.zeros((*lead, compress_ratio), dtype=mx.int32),
+                    mx.ones((half,), dtype=mx.float32),
+                    mx.zeros((half,), dtype=mx.int32),
+                    heads=heads,
+                    head_dim=head_dim,
+                    compress_ratio=compress_ratio,
+                    rotary_dim=rotary_dim,
+                )
+            )
+    except Exception:
+        _INDEX_DISABLED = True
+        logger.warning(
+            "Qwen4 fused indexer kernel failed; using the MLX path", exc_info=True
         )
         return False
     _READY.add(signature)
