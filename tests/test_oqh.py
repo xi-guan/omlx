@@ -988,6 +988,24 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
         set_verify_qmm_armed(False)
 
 
+@pytest.mark.parametrize("code", ["t2", "t3", "t4", "t5", "t6"])
+def test_trellis_unrolled_rows_keep_looped_bits(code, monkeypatch):
+    rng = np.random.default_rng(41)
+    for n, k in ((256, 2048), (128, 640)):
+        tensors, _ = _trellis_matrix(rng, code, n, k)
+        decode = TrellisLinear(
+            "p", {f"p.{name}": mx.array(v) for name, v in tensors.items()}
+        ).kernels()[0]
+        for rows in (1, 2, 3, 4, 7, 16):
+            x = (mx.random.normal((1, rows, k)) * 3).astype(mx.bfloat16)
+            outs = []
+            for unrolled in (False, True):
+                monkeypatch.setattr(gemv, "_ROWS_UNROLLED", unrolled)
+                decode._plans.clear()
+                outs.append(decode(x).view(mx.uint16))
+            assert mx.array_equal(*outs).item()
+
+
 def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     rng = np.random.default_rng(11)
     tensors, _ = _trellis_matrix(rng, "t4", 256, 1024)

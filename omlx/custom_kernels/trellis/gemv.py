@@ -364,6 +364,9 @@ DENSE_ROWS = r"""
 
 MAX_ROWS = 4
 MAX_PASSES = 4
+_ROWS_UNROLLED = str(mx.device_info().get("architecture", "")).startswith(
+    "applegpu_g16"
+)
 _KERNELS: dict = {}
 
 
@@ -390,7 +393,8 @@ def passes(rows: int) -> int:
 
 
 def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
-    key = (code, rows, parts, small)
+    unrolled = rows > 1 and _ROWS_UNROLLED
+    key = (code, rows, parts, small, unrolled)
     if key not in _KERNELS:
         main = MAIN_1 if rows == 1 else MAIN_M
         source = (
@@ -408,10 +412,10 @@ def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
         _KERNELS[key] = live_rows.kernel(
             row="int(threadgroup_position_in_grid.x) / (N / 128 * (K / KR)) * MT",
             rows=live_rows.template_rows("RT"),
-            name=f"omlx_trellis_gemv_{code}_m{rows}_p{parts}{'_s' if small else ''}",
+            name=f"omlx_trellis_gemv_{code}_m{rows}_p{parts}{'_s' if small else ''}{'_u' if unrolled else ''}",
             input_names=["w", "x", "signs", "rs"],
             output_names=["y"],
-            header=codes.HELPERS + codes.group_fma(code, rows),
+            header=codes.HELPERS + codes.group_fma(code, rows, unrolled),
             source=source,
         )
     return _KERNELS[key]
