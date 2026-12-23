@@ -1,5 +1,50 @@
 <template x-if="managerModelInfo(model.name)">
     <button
+        @click.stop="updateModelSetting(model.name, 'is_pinned', !managerModelInfo(model.name)?.pinned)"
+        @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
+        @mouseleave="hideTip()"
+        @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
+        @blur="hideTip()"
+        role="switch" :aria-checked="managerModelInfo(model.name)?.pinned ? 'true' : 'false'"
+        aria-label="{{ t('settings.models.table.pin') }}"
+        :class="managerModelInfo(model.name)?.pinned ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100'"
+        class="flex p-1.5 rounded-lg transition-all">
+        <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path :fill="managerModelInfo(model.name)?.pinned ? 'currentColor' : 'none'" d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+    </button>
+</template>
+<template x-if="managerModelInfo(model.name)">
+    <button
+        @click.stop="updateModelSetting(model.name, 'is_hidden', !managerModelInfo(model.name)?.is_hidden)"
+        @mouseenter="showTip($event.currentTarget, !managerModelInfo(model.name)?.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
+        @mouseleave="hideTip()"
+        @focus="showTip($event.currentTarget, !managerModelInfo(model.name)?.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
+        @blur="hideTip()"
+        role="switch" :aria-checked="!managerModelInfo(model.name)?.is_hidden ? 'true' : 'false'"
+        aria-label="{{ t('settings.models.table.visible') }}"
+        :class="!managerModelInfo(model.name)?.is_hidden ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100'"
+        class="flex p-1.5 rounded-lg transition-all">
+        <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/><path x-show="managerModelInfo(model.name)?.is_hidden" d="m3 3 18 18"/></svg>
+    </button>
+</template>
+<template x-if="managerModelInfo(model.name) && ['llm', 'vlm'].includes(managerModelInfo(model.name)?.model_type || 'llm')">
+    <button
+        @click.stop="updateModelSetting(model.name, 'is_default', true)"
+        @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
+        @mouseleave="hideTip()"
+        @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
+        @blur="hideTip()"
+        :aria-pressed="managerModelInfo(model.name)?.is_default ? 'true' : 'false'"
+        aria-label="{{ t('settings.models.table.default') }}"
+        :class="managerModelInfo(model.name)?.is_default ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100'"
+        class="flex p-1.5 rounded-lg transition-all">
+        <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle x-show="managerModelInfo(model.name)?.is_default" cx="12" cy="12" r="5" fill="currentColor"/></svg>
+    </button>
+</template>
+<template x-if="managerModelInfo(model.name) && !['llm', 'vlm'].includes(managerModelInfo(model.name)?.model_type || 'llm')">
+    <span class="flex-shrink-0" style="width: 1.75rem" aria-hidden="true"></span>
+</template>
+<template x-if="managerModelInfo(model.name)">
+    <button
         @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
         @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
         @mouseleave="hideTip()"

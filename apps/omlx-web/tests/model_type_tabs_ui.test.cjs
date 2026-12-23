@@ -64,4 +64,19 @@ const typeOf = modelType => vm.runInNewContext(typeExpr, {
 });
 assert.equal(typeOf('vlm'), 'llm');
 assert.equal(typeOf('embedding'), 'embedding');
+const read = f => fs.readFileSync(path.join(root, 'omlx_web', f), 'utf8');
+const toggles = read('templates/dashboard/_manager_model_favorite.html');
+const shown = info => Object.fromEntries([...toggles.matchAll(/<template x-if="([^"]+)">\s*<button\s+@click\.stop="updateModelSetting\(model\.name, '(\w+)'/g)]
+    .map(([, expr, field]) => [field, Boolean(vm.runInNewContext(expr, {model: {name: 'x'}, managerModelInfo: () => info}))]));
+assert.deepEqual(shown({model_type: 'vlm'}), {is_pinned: true, is_hidden: true, is_default: true, is_favorite: true});
+assert.deepEqual(shown({model_type: 'embedding'}), {is_pinned: true, is_hidden: true, is_default: false, is_favorite: true},
+    'only chat models can be the default');
+assert.deepEqual(shown(undefined), {is_pinned: false, is_hidden: false, is_default: false, is_favorite: false},
+    'LoRA rows have no toggles');
+
+const css = read('static/css/fork.css');
+const entry = css.match(/button\[\\@click\^="([^"]+)"\]/)[1];
+assert.ok(read('templates/dashboard/_navbar.html').includes(`@click="${entry}`), 'fork.css still matches the Model Settings menu entry');
+assert.ok(css.includes('[style*="min-width: 6rem"]') && css.includes(`[\\@click="toggleManagerSort('name')"]`)
+    && html.includes(`@click="toggleManagerSort('name')"`), 'fork.css still matches the action column of rows and header');
 console.log('PASS: one LLM tab holds vision models, marked with a Vision badge');
