@@ -993,6 +993,24 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
         set_verify_qmm_armed(False)
 
 
+@pytest.mark.parametrize("code", ["t2", "t3", "t4", "t5", "t6"])
+def test_trellis_unrolled_rows_keep_looped_bits(code, monkeypatch):
+    rng = np.random.default_rng(41)
+    for n, k in ((256, 2048), (128, 640)):
+        tensors, _ = _trellis_matrix(rng, code, n, k)
+        decode = TrellisLinear(
+            "p", {f"p.{name}": mx.array(v) for name, v in tensors.items()}
+        ).kernels()[0]
+        for rows in (1, 2, 3, 4, 7, 16):
+            x = (mx.random.normal((1, rows, k)) * 3).astype(mx.bfloat16)
+            outs = []
+            for unrolled in (False, True):
+                monkeypatch.setattr(gemv, "_ROWS_UNROLLED", unrolled)
+                decode._plans.clear()
+                outs.append(decode(x).view(mx.uint16))
+            assert mx.array_equal(*outs).item()
+
+
 def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     rng = np.random.default_rng(11)
     tensors, _ = _trellis_matrix(rng, "t4", 256, 1024)
@@ -1962,6 +1980,21 @@ def test_trellis_moe_window_computes_only_the_live_rows(routed):
         assert not mx.any(got[:, live:] != 0)
     with live_rows.window(_live(1), 4):
         assert mx.array_equal(run(x, residual), want)
+
+
+def test_trellis_moe_gate_up_order_keeps_bits(monkeypatch):
+    rng = np.random.default_rng(43)
+    moe, _, hidden = _routed_trellis_moe(rng)
+    for rows in (1, 2, 4, 7):
+        x = mx.array(rng.normal(0, 1, (1, rows, hidden)), mx.bfloat16)
+        route = moe._route(moe._logits(x))
+        outs, parts = [], []
+        for blocks_outer in (False, True):
+            monkeypatch.setattr(moe_kernels, "_GATE_UP_BLOCKS_OUTER", blocks_outer)
+            outs.append(moe(x).view(mx.uint16))
+            parts.append(moe.kernels()._gate_up(x, route[0])[0].view(mx.uint32))
+        assert mx.array_equal(*outs).item()
+        assert mx.array_equal(*parts).item()
 
 
 def test_trellis_moe_down_launch_can_reread_one_gate_up_output():

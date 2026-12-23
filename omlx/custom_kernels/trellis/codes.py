@@ -145,16 +145,17 @@ def _quad_fma(code: str, ql: int, rows: int, acc) -> str:
     return f"{{ {quad_d(code, ql)} {cv} {' '.join(fm)} }}"
 
 
-def group_fma(code: str, rows: int = 1) -> str:
+def group_fma(code: str, rows: int = 1, unrolled: bool = False) -> str:
     """``group_fma``: decode one 16-quad group and FMA it into ``rows`` inputs.
 
     Bytes become halves through their bit pattern (subnormal, x 2^-24); the
-    caller scales the sum back and subtracts ``centre * sum(x)``."""
+    caller scales the sum back and subtracts ``centre * sum(x)``. ``unrolled``
+    writes out all 16 quads for every code, with the same arithmetic."""
     sig = "thread const float* xv" if rows == 1 else "thread const half* xv"
     out = [
         f"__attribute__((always_inline)) inline void group_fma(uint pv, uint4 c, thread const uint* e, {sig}, thread float* a) {{"
     ]
-    words = _quartet_words(code) if rows > 1 else None
+    words = _quartet_words(code) if rows > 1 and not unrolled else None
     if words is None:
         for ql in range(16):
             out.append("  " + _quad_fma(code, ql, rows, lambda t, f=ql >> 2: f"a[{t * 4 + f}]"))
