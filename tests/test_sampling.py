@@ -346,6 +346,223 @@ def test_fused_topk_logprobs_normalizes_raw_logits(vocab, top_k):
     assert mx.all(vals[:, :-1] >= vals[:, 1:]).item()
 
 
+_TOPK_REAL_VOCAB = 248320
+
+
+def _topk_both_kernels(monkeypatch, values, top_k, normalize):
+    from omlx.utils import sampling
+
+    out = []
+    monkeypatch.setattr(sampling, "_TOPK_RANKED_MIN_K", 1)
+    for ranked in (False, True):
+        monkeypatch.setattr(sampling, "_TOPK_RANKED", ranked)
+        ids, vals = fused_topk_logprobs(values, top_k, normalize=normalize)
+        mx.eval(ids, vals)
+        out.append((np.array(ids), np.array(vals)))
+    return out
+
+
+def _assert_topk_ranked_exact(monkeypatch, values, top_k, normalize):
+    (old_ids, old_vals), (new_ids, new_vals) = _topk_both_kernels(
+        monkeypatch, values, top_k, normalize
+    )
+    assert np.array_equal(old_ids, new_ids)
+    assert np.array_equal(old_vals.view(np.uint32), new_vals.view(np.uint32))
+    full = np.array(values.astype(mx.float32))
+    vocab = full.shape[-1]
+    order = np.arange(vocab)
+    for row in range(full.shape[0]):
+        ref = np.lexsort((order, -full[row]))[:top_k]
+        assert np.array_equal(new_ids[row], ref)
+        picked = full[row][ref]
+        if not normalize:
+            assert np.array_equal(new_vals[row], picked)
+            continue
+        finite = np.isfinite(picked)
+        assert np.array_equal(np.isneginf(new_vals[row]), ~finite)
+        peak = full[row].max()
+        log_z = peak + np.log(np.exp((full[row] - peak).astype(np.float64)).sum())
+        assert np.allclose(new_vals[row][finite], picked[finite] - log_z, atol=1e-3)
+
+
+def test_topk_ranked_source_extends_the_sorted_kernel():
+    from omlx.utils import sampling
+
+    source = sampling._TOPK_STAGE2_RANKED_SOURCE
+    assert source.count("thr_val[sg] = t_last;") == 1
+    assert source.count("thr_sel = thr_exact[0];") == 1
+    assert source.count("thr_sel = gm;") == 1
+    assert source.count("for (int r = 0; r < n_old; ++r) {") == 1
+    assert source.count("rk_idx[off] = ei_reg[it];") == 1
+    assert source.count("rk_idx[off] = bi_reg[i];") == 1
+    assert "RANK_CAP" not in source and "RANK_WIDE_K" not in source
+    assert "thr_sel" not in sampling._TOPK_STAGE2_SOURCE
+
+
+def test_topk_ranked_kernel_is_routed_by_k(monkeypatch):
+    from omlx.utils import sampling
+
+    low, high = sampling._TOPK_RANKED_MIN_K - 1, sampling._TOPK_RANKED_MIN_K
+    monkeypatch.setattr(sampling, "_TOPK_RANKED", True)
+    assert sampling._get_topk_kernels(low)[1] is sampling._TOPK_STAGE2_KERNEL
+    assert sampling._get_topk_kernels(high)[1] is sampling._TOPK_STAGE2_RANKED_KERNEL
+    monkeypatch.setattr(sampling, "_TOPK_RANKED", False)
+    assert sampling._get_topk_kernels(high)[1] is sampling._TOPK_STAGE2_KERNEL
+
+
+def _topk_ranked_paths(row, top_k):
+    """Which path (blocks, elements) the ranked kernel takes for one float32 row."""
+    from omlx.utils import sampling
+
+    vocab = row.shape[0]
+    n_blk = (vocab + 127) // 128
+    if n_blk < top_k:
+        return "serial", "serial"
+    cap = sampling._TOPK_RANKED_CAP
+    if top_k < sampling._TOPK_RANKED_WIDE_K:
+        cap //= 2
+    pad = np.full(n_blk * 128, -np.inf, dtype=np.float32)
+    pad[:vocab] = row
+    bmax = pad.reshape(n_blk, 128).max(axis=1)
+    order = np.lexsort((np.arange(n_blk), -bmax))[:top_k]
+    exact = bmax[order[-1]]
+    group = (np.arange(n_blk) % 256) >> 5
+    per = (top_k + 7) // 8
+    tops = [np.sort(bmax[group == s])[::-1] for s in range(8)]
+    blocks = "serial"
+    if all(len(t) >= per for t in tops):
+        loose = min(t[per - 1] for t in tops)
+        passing = int((bmax >= loose).sum())
+        if np.isfinite(loose) and top_k <= passing <= cap:
+            blocks = "ranked"
+    elements = "serial"
+    if np.isfinite(exact):
+        cand = pad.reshape(n_blk, 128)[order].ravel()
+        keep = cand[cand >= exact]
+        if top_k <= keep.size <= cap and not (keep == 0).any():
+            elements = "ranked"
+    return blocks, elements, int(keep.size) if np.isfinite(exact) else 0
+
+
+def test_topk_adversarial_rows_reach_every_ranked_path_and_fallback():
+    rows = _topk_adversarial_rows(_TOPK_REAL_VOCAB)
+    wide = {name: _topk_ranked_paths(row, 64) for name, row in rows.items()}
+    narrow = {name: _topk_ranked_paths(row, 20) for name, row in rows.items()}
+    assert wide["all_equal"][:2] == ("serial", "serial")
+    assert wide["few_finite"][:2] == ("serial", "serial")
+    assert wide["blocks_over_cap"][:2] == ("serial", "ranked")
+    assert wide["dense_top_blocks"][:2] == ("ranked", "serial")
+    assert wide["one_block"][:2] == ("ranked", "ranked")
+    assert wide["signed_zeros_on_top"][1] == "serial"
+    assert narrow["signed_zeros_on_top"][1] == "serial"
+    assert wide["blocks_two_per_thread"][:2] == ("ranked", "ranked")
+    assert narrow["blocks_two_per_thread"][:2] == ("serial", "ranked")
+    assert wide["elements_two_per_thread"] == ("ranked", "ranked", 456)
+    assert narrow["elements_two_per_thread"] == ("ranked", "serial", 280)
+    assert _topk_ranked_paths(rows["one_block"][:8192], 64)[:2] == ("serial", "ranked")
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("vocab", [256, 8192, 100003, _TOPK_REAL_VOCAB, 262144])
+@pytest.mark.parametrize("top_k", [1, 2, 20, 63, 64])
+def test_topk_ranked_matches_sorted_kernel(monkeypatch, top_k, vocab, dtype):
+    mx.random.seed(top_k * 1000 + vocab % 997)
+    for rows in (1, 4):
+        values = (mx.random.normal((rows, vocab)) * 4).astype(dtype)
+        for normalize in (True, False):
+            _assert_topk_ranked_exact(monkeypatch, values, top_k, normalize)
+
+
+def _topk_adversarial_rows(vocab):
+    rng = np.random.default_rng(11)
+    neg_inf = np.float32(-np.inf)
+
+    def base():
+        return (rng.standard_normal(vocab) * 4).astype(np.float32)
+
+    rows = {}
+    rows["all_equal"] = np.full(vocab, 1.5, dtype=np.float32)
+    rows["all_zero"] = np.zeros(vocab, dtype=np.float32)
+    row = base()
+    row[rng.choice(vocab, 200, replace=False)] = 50.0
+    rows["ties_at_top"] = row
+    row = base()
+    row[rng.choice(vocab, 30, replace=False)] = 60.0
+    row[rng.choice(vocab, 1000, replace=False)] = 40.0
+    rows["ties_at_threshold_over_cap"] = row
+    row = base()
+    row[777 * 128 : 777 * 128 + 100] = 40.0 + np.arange(100, dtype=np.float32) * 0.25
+    rows["one_block"] = row
+    row = base()
+    blocks = [96 + 256 * j + t for j in range(vocab // (128 * 256)) for t in range(32)]
+    for n, blk in enumerate(blocks[:90]):
+        row[blk * 128 + (n * 7) % 128] = 45.0 + n * 0.5
+    rows["one_simdgroup"] = row
+    for name, count in (("few_finite", 5), ("finite_over_k", 70)):
+        row = np.full(vocab, neg_inf, dtype=np.float32)
+        row[rng.choice(vocab, count, replace=False)] = rng.standard_normal(count).astype(np.float32)
+        rows[name] = row
+    row = base()
+    blocked = row[: (vocab // 128) * 128].reshape(-1, 128)
+    blocked[rng.choice(blocked.shape[0], blocked.shape[0] // 2, replace=False)] = neg_inf
+    rows["neg_inf_blocks"] = row
+    row = -np.abs(base()) - 1.0
+    picks = rng.choice(vocab, 40, replace=False)
+    row[picks[:20]] = 0.0
+    row[picks[20:]] = -0.0
+    rows["signed_zeros_on_top"] = row
+    row = base()
+    row[:] = np.round(row)
+    rows["heavy_ties"] = row
+    row = base()
+    for blk in rng.choice(vocab // 128, 600, replace=False):
+        row[blk * 128 + blk % 128] = 50.0
+    rows["blocks_over_cap"] = row
+    row = base()
+    for blk in rng.choice(vocab // 128, 70, replace=False):
+        row[blk * 128 : blk * 128 + 128] = 45.0
+    rows["dense_top_blocks"] = row
+    row = base()
+    for blk in rng.choice(vocab // 128, 400, replace=False):
+        row[blk * 128 + blk % 128] = 50.0
+    rows["blocks_two_per_thread"] = row
+    row = base()
+    for n, blk in enumerate(np.sort(rng.choice(vocab // 128, 64, replace=False))):
+        row[blk * 128 + 3 : blk * 128 + 3 + (14 if n < 20 else 4)] = 45.0
+    rows["elements_two_per_thread"] = row
+    return rows
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("top_k", [1, 20, 63, 64])
+def test_topk_ranked_matches_sorted_kernel_on_adversarial_rows(monkeypatch, top_k, dtype):
+    rows = _topk_adversarial_rows(_TOPK_REAL_VOCAB)
+    for name, row in rows.items():
+        values = mx.array(row[None]).astype(dtype)
+        for normalize in (True, False):
+            if name == "signed_zeros_on_top":
+                (old_ids, old_vals), (new_ids, new_vals) = _topk_both_kernels(
+                    monkeypatch, values, top_k, normalize
+                )
+                assert np.array_equal(old_ids, new_ids), name
+                assert np.array_equal(old_vals.view(np.uint32), new_vals.view(np.uint32)), name
+                continue
+            _assert_topk_ranked_exact(monkeypatch, values, top_k, normalize)
+    stacked = mx.array(np.stack([rows["ties_at_top"], rows["one_block"], rows["few_finite"], rows["heavy_ties"]]))
+    for normalize in (True, False):
+        _assert_topk_ranked_exact(monkeypatch, stacked.astype(dtype), top_k, normalize)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_topk_ranked_matches_sorted_kernel_on_quantized_rows(monkeypatch, seed):
+    rng = np.random.default_rng(seed)
+    for top_k in (8, 20, 23, 24, 40, 64):
+        scale = rng.choice([1.5, 3.0, 6.0, 12.0, 40.0])
+        rows = np.round(rng.standard_normal((2, _TOPK_REAL_VOCAB)) * scale)
+        values = mx.array(rows.astype(np.float32))
+        _assert_topk_ranked_exact(monkeypatch, values, top_k, bool(seed % 2))
+
+
 def test_make_shared_sampler_reuses_one_object_per_parameter_set():
     sampler = make_shared_sampler(temp=0.7, top_p=0.95, top_k=20)
     assert make_shared_sampler(temp=0.7, top_p=0.95, top_k=20) is sampler

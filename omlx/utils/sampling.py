@@ -327,12 +327,223 @@ _TOPK_STAGE2_SOURCE = """
     }
 """
 
+_TOPK_RANKED = True
+_TOPK_RANKED_CAP = 512
+_TOPK_RANKED_WIDE_K = 24
+_TOPK_RANKED_MIN_K = 8
+
+_TOPK_RANKED_DECL = """
+    threadgroup float thr_val[8];
+    threadgroup int thr_ok[8];
+    threadgroup int sg_tot[8];
+    threadgroup float thr_exact[1];
+    threadgroup float rk_val[RANK_CAP];
+    threadgroup int rk_idx[RANK_CAP];
+    threadgroup float4 rk_v4[RANK_CAP / 4];
+    threadgroup int4 rk_i4[RANK_CAP / 4];
+    constexpr int RANK_N = (K < RANK_WIDE_K) ? RANK_CAP / 2 : RANK_CAP;
+    float thr_sel = -INFINITY;
+    int n_old = min(K, int(n_blk));
+"""
+
+# every simdgroup has PER block maxima >= thr, so the K largest block maxima are >= thr
+_TOPK_RANKED_BLOCKS = """
+        if (n_sel == K) {
+            constexpr int PER = (K + 7) / 8;
+            float t_bm[8];
+            int t_bi[8];
+            for (int i = 0; i < 8; ++i) {
+                t_bm[i] = bm_reg[i];
+                t_bi[i] = bi_reg[i];
+            }
+            float t_best = best_bm;
+            int t_best_i = best_bi;
+            int t_slot = best_slot;
+            float t_last = -INFINITY;
+            int t_have = 1;
+            for (int r = 0; r < PER; ++r) {
+                float sm = simd_max(t_best);
+                int cand_i = (t_best_i >= 0 && t_best == sm) ? t_best_i : 0x7fffffff;
+                int s_i = simd_min(cand_i);
+                t_last = sm;
+                if (s_i == 0x7fffffff) t_have = 0;
+                if (t_best_i == s_i && t_slot >= 0) {
+                    t_bm[t_slot] = -INFINITY;
+                    t_bi[t_slot] = -1;
+                    t_best = -INFINITY;
+                    t_best_i = -1;
+                    t_slot = -1;
+                    for (int i = 0; i < 8; ++i) {
+                        if (t_bi[i] >= 0 &&
+                            (t_best_i < 0 || t_bm[i] > t_best ||
+                             (t_bm[i] == t_best && t_bi[i] < t_best_i))) {
+                            t_best = t_bm[i];
+                            t_best_i = t_bi[i];
+                            t_slot = i;
+                        }
+                    }
+                }
+            }
+            if (lane == 0u) {
+                thr_val[sg] = t_last;
+                thr_ok[sg] = t_have;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float thr = thr_val[0];
+            int thr_all = thr_ok[0];
+            for (int w = 1; w < 8; ++w) {
+                thr = min(thr, thr_val[w]);
+                thr_all &= thr_ok[w];
+            }
+            if (thr_all != 0 && thr > -INFINITY) {
+                int cnt = 0;
+                for (int i = 0; i < 8; ++i) {
+                    if (bi_reg[i] >= 0 && bm_reg[i] >= thr) ++cnt;
+                }
+                int off = simd_prefix_exclusive_sum(cnt);
+                int tot = simd_sum(cnt);
+                if (lane == 0u) sg_tot[sg] = tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                int n_bk = 0;
+                for (int w = 0; w < 8; ++w) {
+                    int c = sg_tot[w];
+                    if (w < int(sg)) off += c;
+                    n_bk += c;
+                }
+                if (n_bk >= K && n_bk <= RANK_N) {
+                    for (int i = 0; i < 8; ++i) {
+                        if (bi_reg[i] >= 0 && bm_reg[i] >= thr) {
+                            rk_val[off] = bm_reg[i];
+                            rk_idx[off] = bi_reg[i];
+                            ++off;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    int n_vec = (n_bk + 3) >> 2;
+                    if (int(tid) < n_vec) {
+                        float4 pv;
+                        int4 pi;
+                        for (int c = 0; c < 4; ++c) {
+                            int p = int(tid) * 4 + c;
+                            pv[c] = (p < n_bk) ? rk_val[p] : -INFINITY;
+                            pi[c] = (p < n_bk) ? rk_idx[p] : 0x7fffffff;
+                        }
+                        rk_v4[tid] = pv;
+                        rk_i4[tid] = pi;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int j = int(tid); j < n_bk; j += 256) {
+                        float v = rk_val[j];
+                        int id = rk_idx[j];
+                        int rank = 0;
+                        for (int i = 0; i < n_vec; ++i) {
+                            float4 u = rk_v4[i];
+                            int4 c = select(int4(0), int4(1), u > float4(v)) +
+                                     select(int4(0), int4(1), u == float4(v)) *
+                                         select(int4(0), int4(1), rk_i4[i] < int4(id));
+                            rank += c.x + c.y + c.z + c.w;
+                        }
+                        if (rank < K) sel_blks[rank] = id;
+                        if (rank == K - 1) thr_exact[0] = v;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    thr_sel = thr_exact[0];
+                    n_old = 0;
+                }
+            }
+        }
+"""
+
+# the K selected blocks each hold an element >= thr_sel, so the top K are >= thr_sel
+_TOPK_RANKED_ELEMS = """
+        if (n_sel == K && thr_sel > -INFINITY) {
+            int cnt = 0;
+            for (int it = 0; it < MAX_IT; ++it) {
+                if (ei_reg[it] >= 0 && ev_reg[it] >= thr_sel) {
+                    cnt += (ev_reg[it] == 0.0f) ? (RANK_CAP + 1) : 1;
+                }
+            }
+            int off = simd_prefix_exclusive_sum(cnt);
+            int tot = simd_sum(cnt);
+            if (lane == 0u) sg_tot[sg] = tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int n_sv = 0;
+            for (int w = 0; w < 8; ++w) {
+                int c = sg_tot[w];
+                if (w < int(sg)) off += c;
+                n_sv += c;
+            }
+            if (n_sv >= K && n_sv <= RANK_N) {
+                for (int it = 0; it < MAX_IT; ++it) {
+                    if (ei_reg[it] >= 0 && ev_reg[it] >= thr_sel) {
+                        rk_val[off] = ev_reg[it];
+                        rk_idx[off] = ei_reg[it];
+                        ++off;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                int n_vec = (n_sv + 3) >> 2;
+                if (int(tid) < n_vec) {
+                    float4 pv;
+                    int4 pi;
+                    for (int c = 0; c < 4; ++c) {
+                        int p = int(tid) * 4 + c;
+                        pv[c] = (p < n_sv) ? rk_val[p] : -INFINITY;
+                        pi[c] = (p < n_sv) ? rk_idx[p] : 0x7fffffff;
+                    }
+                    rk_v4[tid] = pv;
+                    rk_i4[tid] = pi;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int j = int(tid); j < n_sv; j += 256) {
+                    float v = rk_val[j];
+                    int id = rk_idx[j];
+                    int rank = 0;
+                    for (int i = 0; i < n_vec; ++i) {
+                        float4 u = rk_v4[i];
+                        int4 c = select(int4(0), int4(1), u > float4(v)) +
+                                 select(int4(0), int4(1), u == float4(v)) *
+                                     select(int4(0), int4(1), rk_i4[i] < int4(id));
+                        rank += c.x + c.y + c.z + c.w;
+                    }
+                    if (rank < K) {
+                        out_ids[row * uint(K) + uint(rank)] = id;
+                        out_vals[row * uint(K) + uint(rank)] = v - log_z;
+                    }
+                }
+                return;
+            }
+        }
+"""
+
+_TOPK_STAGE2_RANKED_SOURCE = (
+    _TOPK_STAGE2_SOURCE.replace(
+        "    threadgroup int sel_blks[64];\n",
+        "    threadgroup int sel_blks[64];\n" + _TOPK_RANKED_DECL,
+    )
+    .replace(
+        "        for (int r = 0; r < n_sel; ++r) {\n",
+        _TOPK_RANKED_BLOCKS + "        for (int r = 0; r < n_old; ++r) {\n",
+    )
+    .replace(
+        "            if (tid == 0u) sel_blks[r] = gi;\n",
+        "            if (tid == 0u) sel_blks[r] = gi;\n            thr_sel = gm;\n",
+    )
+    .replace(
+        "        for (int r = 0; r < K; ++r) {\n",
+        _TOPK_RANKED_ELEMS + "        for (int r = 0; r < K; ++r) {\n",
+    )
+    .replace("RANK_CAP", str(_TOPK_RANKED_CAP))
+    .replace("RANK_WIDE_K", str(_TOPK_RANKED_WIDE_K))
+)
+
 _TOPK_STAGE1_KERNEL = None
 _TOPK_STAGE2_KERNEL = None
+_TOPK_STAGE2_RANKED_KERNEL = None
 
 
-def _get_topk_kernels():
-    global _TOPK_STAGE1_KERNEL, _TOPK_STAGE2_KERNEL
+def _get_topk_kernels(k: int):
+    global _TOPK_STAGE1_KERNEL, _TOPK_STAGE2_KERNEL, _TOPK_STAGE2_RANKED_KERNEL
     if _TOPK_STAGE1_KERNEL is None:
         _TOPK_STAGE1_KERNEL = mx.fast.metal_kernel(
             name="omlx_topk_block_max_lse",
@@ -346,6 +557,14 @@ def _get_topk_kernels():
             output_names=["out_ids", "out_vals"],
             source=_TOPK_STAGE2_SOURCE,
         )
+        _TOPK_STAGE2_RANKED_KERNEL = mx.fast.metal_kernel(
+            name="omlx_topk_merge_ranked",
+            input_names=["logits", "bmax", "blse"],
+            output_names=["out_ids", "out_vals"],
+            source=_TOPK_STAGE2_RANKED_SOURCE,
+        )
+    if _TOPK_RANKED and k >= _TOPK_RANKED_MIN_K:
+        return _TOPK_STAGE1_KERNEL, _TOPK_STAGE2_RANKED_KERNEL
     return _TOPK_STAGE1_KERNEL, _TOPK_STAGE2_KERNEL
 
 
@@ -385,7 +604,7 @@ def fused_topk_logprobs(
         flat = values.reshape(rows, vocab)
         n_blk = (vocab + _TOP_K_CHUNK - 1) // _TOP_K_CHUNK
         n_tg_x = (n_blk + 7) // 8
-        k1, k2 = _get_topk_kernels()
+        k1, k2 = _get_topk_kernels(k)
         flag = 1 if normalize else 0
         bmax, blse = k1(
             inputs=[flat],
