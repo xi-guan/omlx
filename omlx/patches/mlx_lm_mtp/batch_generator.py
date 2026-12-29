@@ -3766,7 +3766,7 @@ def _chain_next_drafts(
     draft_accept_lps: List[Any] = []
 
     chain_prefix = committed[-1:]
-    h = head_hidden[:, -1:]
+    h = head_hidden[:, -1:] if row is None else mx.take(head_hidden, row, axis=1)
     chain_cache = state.mtp_cache
     if state.head_clone and depth > 1:
         chain_cache = _clone_mtp_head_cache(state.mtp_cache)
@@ -5397,17 +5397,22 @@ class _LazyCycle:
     base: int
 
 
+_LAZY_MAX_DEPTH = 3
+
+
 def _lazy_cycle_ready(gen_batch, state, gdn_states, k) -> bool:
     model = gen_batch.model
+    depth = _next_draft_depth(state)
     return (
         1 <= k <= _context_copy.MAX_COPY
+        and not state.copy_drafts
         and gdn_states is not None
-        and state.controller is None
-        and state.depth == 1
+        and state.depth_sizer is None
+        and 1 <= depth <= _LAZY_MAX_DEPTH
         and callable(getattr(_mtp_language_model(model), "mtp_verify_front", None))
         and _drafts_before_commit(model)
         and _coarse_draft_head(model) is not None
-        and not _live_processors(_proc_list(gen_batch), k + 2)
+        and not _live_processors(_proc_list(gen_batch), k + 1 + depth)
         and (_is_greedy(gen_batch) or 0 < _sparse_top_k(_resolve_sampler(gen_batch)) <= 32)
     )
 
@@ -5424,7 +5429,13 @@ def _queue_lazy_cycle(gen_batch, state, hidden, host_arr, m_arr, anchor, k):
     committed = mx.where(mx.arange(k + 1) < m_arr, rows, anchor)
     drafted = copy.copy(state)
     _chain_next_drafts(
-        gen_batch, drafted, hidden[:, : k + 1], committed, None, depth=1, row=m_arr
+        gen_batch,
+        drafted,
+        hidden[:, : k + 1],
+        committed,
+        None,
+        depth=_next_draft_depth(state),
+        row=m_arr,
     )
     inputs = mx.concatenate([anchor, drafted.drafts])[None]
     front = _call_verify_front(
