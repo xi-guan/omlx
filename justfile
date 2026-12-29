@@ -44,6 +44,52 @@ setup:
     uv sync --dev
     log_done "setup complete"
 
+# build the native kernels against the installed MLX (old ones are moved aside, a running server keeps them)
+kernels:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_log_lib}}
+    old=$(mktemp -d -t omlx-old-kernels)
+    git ls-files --others --ignored --exclude-standard omlx/custom_kernels \
+        | { grep -E '\.(so|metallib)$' || true; } | while IFS= read -r f; do
+            mkdir -p "$old/$(dirname "$f")"
+            mv "$f" "$old/$f"
+        done
+    log_info "old kernels moved to $old"
+    OMLX_WITH_CUSTOM_KERNEL=1 run_quiet "building kernels" \
+        uv pip install --python .venv/bin/python -e . --no-deps
+    .venv/bin/python -c 'from omlx.custom_kernels import native_kernel_status as s; import sys; bad = [k for k, v in s().items() if not v["available"]]; print("kernels:", ", ".join(s())); sys.exit(f"not loaded: {bad}" if bad else 0)'
+    log_done "kernels built"
+
+# bring this machine to the fork's main: fetch, switch, install deps, build kernels; then `just restart`
+upgrade:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_log_lib}}
+    log_info "fetching fork"
+    git fetch origin main
+    if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+        if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            log_error "uncommitted changes; commit or stash them first"
+            git status --short --untracked-files=no >&2
+            exit 1
+        fi
+        tag="backup/pre-upgrade-$(date +%Y%m%d-%H%M%S)"
+        git tag "$tag"
+        if ! git merge-base --is-ancestor HEAD origin/main; then
+            log_warn "$(git rev-list --count origin/main..HEAD) local commit(s) are not on the fork's main and will leave this branch (kept at $tag)"
+            read -r -p "switch to origin/main anyway? [y/N] " answer
+            [[ "$answer" == [yY] ]] || { git tag -d "$tag" > /dev/null; log_error "not upgraded"; exit 1; }
+        fi
+        log_info "$(git rev-parse --short HEAD) → $(git rev-parse --short origin/main), old version kept at $tag"
+        git reset --hard origin/main
+    else
+        log_info "already at the fork's main"
+    fi
+    just setup
+    just kernels
+    log_done "upgrade complete; run 'just restart' to apply"
+
 # editable install into venv
 install:
     #!/usr/bin/env bash
@@ -96,7 +142,7 @@ lint:
 config verb *args:
     @OMLX_API_KEY="${OMLX_API_KEY:-${LOCAL_OLMX_TOKEN:-}}" "$HOME/.config/omlx/omlxctl" {{verb}} {{args}}
 
-# run as a persistent launchd service: just service <install|uninstall|status|logs|restart>
+# run as a persistent launchd service: just service <install|uninstall|status|logs|start|stop|restart>
 service verb:
     @just _service-{{verb}}
 
@@ -143,6 +189,24 @@ _service-status:
 [private]
 _service-logs:
     @tail -f "$HOME/.omlx/logs/server.out.log" "$HOME/.omlx/logs/server.err.log"
+
+# stop until `just service start`; a login or reboot starts it again
+[private]
+_service-stop:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_log_lib}}
+    launchctl unload "{{_plist_dst}}" 2>/dev/null || true
+    log_done "service stopped"
+
+# start a stopped service
+[private]
+_service-start:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_log_lib}}
+    launchctl load "{{_plist_dst}}"
+    log_done "service started"
 
 # reload after code/config changes
 [private]
