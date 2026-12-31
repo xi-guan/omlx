@@ -51,6 +51,7 @@ import mlx.core as mx
 
 from omlx.custom_kernels.nax import is_nax_available
 
+from . import gather_row_tiles as _row_tiles
 from . import m5_gather_qmm_nax as _nax
 from .moe_routes import sort_routes
 
@@ -195,7 +196,8 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
         bits = 4
     if group_size is None or "scales" not in params:
         return None
-    return _nax.sorted_gather_qmm(
+    kernel = _nax if _on_nax_host() else _row_tiles
+    return kernel.sorted_gather_qmm(
         x,
         w,
         params["scales"],
@@ -212,7 +214,7 @@ def _gather_qmm_rerouted(x, w, *args, **kwargs):
     if _global_scale(args, kwargs) is not None:
         # The NAX kernels take no global scale; keep MLX's kernel.
         return _original_gather_qmm(x, w, *args, **kwargs)
-    if kwargs.get("sorted_indices") and _on_nax_host():
+    if kwargs.get("sorted_indices") and (_on_nax_host() or _row_tiles.enabled()):
         out = _nax_sorted_gather_qmm(x, w, args, kwargs)
         if out is not None:
             return out
