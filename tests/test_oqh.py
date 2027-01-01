@@ -1662,10 +1662,11 @@ def test_trellis_moe_adds_a_float16_residual_without_bf16_rounding():
         assert mx.max(mx.abs(got.astype(mx.float32) - want)).item() <= 2.0**-10
 
 
-def _routed_trellis_moe(rng):
-    experts, hidden, inter, w = 128, 512, 128, codes.SPEC["t3"]["W"]
+def _routed_trellis_moe(rng, code="t3", shared_code=None):
+    experts, hidden, inter = 128, 512, 128
 
     def stack(lead, n, k, isign=None):
+        w = codes.SPEC[code if lead else shared_code or code]["W"]
         count, rot = int(np.prod(lead)), min(k & -k, 4096)
         words = rng.integers(0, 2**32, (*lead, n, k * w // 256), dtype=np.uint64)
         return {
@@ -2022,6 +2023,7 @@ def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
     moe, _, hidden = _routed_trellis_moe(rng)
     block = moe.kernels()
     monkeypatch.setattr(block, "nax", False)
+    monkeypatch.setattr(moe_kernels, "_ROW_BANDS", False)
     assert block._bm(767) == 16
     assert block._bm(768) == 32
     x = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
@@ -2032,6 +2034,47 @@ def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
     monkeypatch.setattr(block, "_bm", lambda _m: 16)
     want16 = block.prefill(x, inds, scores, res)
     assert mx.array_equal(got32, want16).item()
+
+
+@pytest.mark.parametrize("shared_code", ["t4", "t6"])
+@pytest.mark.parametrize("code", ["t3", "t3p5", "t4", "t5"])
+def test_trellis_moe_row_bands_keep_bits(monkeypatch, code, shared_code):
+    rng = np.random.default_rng(31)
+    moe, _, hidden = _routed_trellis_moe(rng, code, shared_code)
+    block = moe.kernels()
+    monkeypatch.setattr(block, "nax", False)
+    counts = [1, 7, 8, 9, 16, 17, 24, 25, 31, 32, 33, 40]
+    for first in counts:
+        rows = first + 41
+        inds = np.full((rows, block.top_k), 0, np.uint32)
+        inds[:, 1:] = np.arange(2, block.top_k + 1)
+        inds[first:, 0] = 1
+        inds = mx.array(inds)
+        x = mx.array(rng.normal(0, 0.2, (rows, hidden)), mx.bfloat16)
+        res = mx.array(rng.normal(0, 0.2, (rows, hidden)), mx.bfloat16)
+        scores = mx.array(rng.uniform(0, 1, inds.shape), mx.bfloat16)
+        outs = []
+        for bands in (False, True):
+            monkeypatch.setattr(moe_kernels, "_ROW_BANDS", bands)
+            assert block._bm(rows) == (32 if bands else 16)
+            outs.append(block.prefill(x, inds, scores, res).view(mx.uint16))
+        assert mx.array_equal(*outs).item(), first
+
+
+def test_trellis_moe_row_bands_follow_the_switch(monkeypatch):
+    rng = np.random.default_rng(37)
+    moe, _, hidden = _routed_trellis_moe(rng)
+    block = moe.kernels()
+    x = mx.array(rng.normal(0, 0.2, (96, hidden)), mx.bfloat16)
+    route = moe._route(moe._logits(x))
+    seen, kernel = [], moe_kernels._gemm_kernel
+    monkeypatch.setattr(
+        moe_kernels, "_gemm_kernel", lambda *a: seen.append(a) or kernel(*a)
+    )
+    for a8, switch in ((False, True), (False, False), (True, True)):
+        monkeypatch.setattr(moe_kernels, "_ROW_BANDS", switch)
+        block.prefill(x, *route, x, a8=a8)
+        assert seen[-1][-1] is (switch and not block.nax and not a8)
 
 
 @pytest.mark.parametrize("inter", [256, 1024, 2304, 4224])

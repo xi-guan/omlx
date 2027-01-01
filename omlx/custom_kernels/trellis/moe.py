@@ -44,6 +44,7 @@ NAX_DECODE_ROWS = 32
 PAIR_MIN_BYTES = 60_000_000
 _PAIRS_MATCH: dict[tuple, bool] = {}
 _GATE_UP_BLOCKS_OUTER = gemv._ROWS_UNROLLED
+_ROW_BANDS = gemv._ROWS_UNROLLED
 
 
 def decode_rows() -> int:
@@ -1146,12 +1147,30 @@ def _gemm_source(source: str) -> str:
     )
 
 
+def _row_bands(source: str) -> str:
+    """``GEMM_SIMD`` that multiplies only the 8-row bands a tile uses."""
+    a = source.index("        #pragma unroll\n        for (int kk = 0; kk < BK; kk += 8) {")
+    b = source.index("    }\n\n    const float cen = cf[0];")
+    multiply = source[a:b]
+    branches = " else ".join(
+        f"if (bands == {n}) {{\n{multiply.replace('RB', str(n))}        }}"
+        for n in (4, 3, 2, 1)
+    )
+    length = "    const int len = int(tt.z);\n"
+    head = source[:a].replace(
+        length, length + "    const int bands = (len + 7) >> 3;\n", 1
+    )
+    return f"{head}        {branches}\n{source[b:]}"
+
+
 def _renamed(source: str, name: str) -> str:
     return source.replace(f"inline void {name}(", f"inline void {name}_s(", 1)
 
 
 @cache
-def _gemm_kernel(code: str, shared_code: str, nax: bool, a8: bool = False):
+def _gemm_kernel(
+    code: str, shared_code: str, nax: bool, a8: bool = False, bands: bool = False
+):
     def store(name):
         if a8:
             return codes.group_to_bytes(name, 72)
@@ -1161,11 +1180,14 @@ def _gemm_kernel(code: str, shared_code: str, nax: bool, a8: bool = False):
 
     header = (NAX_TILE_HEADER if nax else "") + codes.HELPERS + store(code)
     source = GEMM_A8 if a8 else GEMM_NAX if nax else GEMM_SIMD
+    if bands:
+        source = _row_bands(source)
     if shared_code != code:
         header += "\n" + _renamed(store(shared_code), "group_store")
         source = _gemm_source(source)
     return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_gemm_{'a8' if a8 else 'nax' if nax else 'simd'}_{code}_{shared_code}",
+        name=f"omlx_trellis_moe_gemm_{'a8' if a8 else 'nax' if nax else 'simd'}"
+        f"{'_bands' if bands else ''}_{code}_{shared_code}",
         input_names=[
             "w",
             "wsh",
@@ -1498,7 +1520,8 @@ class MoEBlock:
 
     def _bm(self, m: int) -> int:
         if not self.nax:
-            return 32 if m * self.top_k >= 48 * self.n_experts else 16
+            many = m * self.top_k >= 48 * self.n_experts
+            return 32 if _ROW_BANDS or many else 16
         return 64 if m * self.top_k >= 64 * self.n_experts else 32
 
     def _tmpl(self, k, kr, rot, n):
@@ -1787,7 +1810,8 @@ class MoEBlock:
             output_shapes=[(m, h), (m * (h // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )
-        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax, a8)
+        bands = _ROW_BANDS and not self.nax and not a8
+        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax, a8, bands)
         cf = self.cf_a8 if a8 else self.cf_prefill
         group = min(ro, 512)
         xr, xs, *scale = self._operand(xr, xs, group, a8)
